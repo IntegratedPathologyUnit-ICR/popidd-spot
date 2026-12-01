@@ -2458,16 +2458,20 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
 
 
 def build_summary_tab(views: Mapping[str, object]) -> pn.Column:
+    # Run Information sits left of QC Checks when there is room, and above it when the
+    # window is too narrow and the row wraps.
+    checks_and_info = responsive_flexbox(
+        flex_item(pn.pane.Markdown("### Run Information"), views["run_info"], min_width=380, grow=2),
+        flex_item(pn.pane.Markdown("### QC Checks"), views["qc_checks"], min_width=600, grow=3),
+        gap=FLEX_GAP_WIDE,
+    )
     return pn.Column(
-        pn.pane.Markdown("### Run Information"),
-        views["run_info"],
         pn.pane.Markdown("### Key QC Metrics"),
         views["indicators"],
         views["qc_flag_cards"],
         pn.pane.Markdown("### Spatial Sample Plots"),
         views["linked_spatial_views"],
-        pn.pane.Markdown("### QC Checks"),
-        views["qc_checks"],
+        checks_and_info,
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
     )

@@ -28,7 +28,7 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
   - Run live with `uv run panel serve spot.py`
   - The side toolbar can be used to, among others, load a file into POPIDD-SPOT.
   - The app has four tabs:
-    - **Summary**: run information, key metrics, QC flags, spatial plots and the QC checks used.
+    - **Summary**: key metrics, QC flags and spatial plots, then the run information next to the QC checks used.
     - **QC Metrics**: cell-level distributions, negative probes and the per-FOV metrics table.
     - **Morphology IF**: a pseudo-IF composite of the morphology marker channels, rebuilt from
     per-cell mean intensities (not the raw image). Channel colours, brightness and visibility

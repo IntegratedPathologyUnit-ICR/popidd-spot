@@ -1,9 +1,9 @@
 [![PyPI version](https://badge.fury.io/py/popidd-spot.svg?icon=si%3Apython)](https://badge.fury.io/py/popidd-spot)
-# <img src="assets/branding/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
+# <img src="https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/branding/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
 
 POPIDD-SPOT let's you perform spot checks for spatial transcriptomics datasets and generate shareable reports.
 
-![SPOT live app showing the Summary tab for a tonsil dataset, with the sidebar open.](assets/img/SPOT_overview.png)
+![SPOT live app showing the Summary tab for a tonsil dataset, with the sidebar open.](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/SPOT_overview.png)
 
 ## Requirements
 
@@ -80,12 +80,12 @@ to 0 in the sidebar turns that check off.
 
 ### Downloading Metadata
 
-- Log in into AtoMx and open the study to be exported ![alt text](assets/img/AtoMx_export.png)
+- Log in into AtoMx and open the study to be exported ![alt text](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/AtoMx_export.png)
 - Click on the EXPORT button and select the data to be exported
   - To use SPOT, you only need to export the metadata
-    - Do so by toggling the *Export cell metadata flat csv file* box under the *FlatCSV Files* section ![alt text](assets/img/AtoMx_md.png)
+    - Do so by toggling the *Export cell metadata flat csv file* box under the *FlatCSV Files* section ![alt text](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/AtoMx_md.png)
   - However, all data including the raw results can also be exported, but this may be done only once.
-- After some time, depending on the amount of data being exported, you can click on Show Export Details to see the relevant export information, including username (xxxxx@icr.ac.uk), export server (eu.export.atomx.nanostring.eu), and project name. ![alt text](assets/img/AtoMx_sftp.png)
+- After some time, depending on the amount of data being exported, you can click on Show Export Details to see the relevant export information, including username (xxxxx@icr.ac.uk), export server (eu.export.atomx.nanostring.eu), and project name. ![alt text](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/AtoMx_sftp.png)
   - **Note that these details may vary!**
 - Open a terminal on the folder where metadata will be downloaded
 - Run `sftp xxxxx@icr.ac.uk@eu.export.atomx.nanostring.eu`

@@ -1,4 +1,4 @@
 popidd_spot.egg-info/
 __pycache__/
 input/internal_datasets/
-report/*.csv
+report/internal_datasets/

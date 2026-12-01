@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import io
 import logging
@@ -80,6 +81,23 @@ DATA_DIR = Path("input")
 REPORT_DIR = Path("report")
 REPORT_PREFIX = "SPOTqc-report_"
 DATA_PREFIX = "SPOTqc-data_"
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "branding" / "spot-mark.svg"
+
+
+# ---------------------------------------------------------------------------
+# Branding
+# ---------------------------------------------------------------------------
+SITE_URL = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot"
+APP_NAME = "SPOT"
+APP_SUBTITLE = "Spatial Profiling Overview Tool"
+BRAND_YELLOW = "#F4C430"  # header background (saffron)
+BRAND_NAVY = "#0F2F42"  # header text and logo tile (8.5:1 contrast on the yellow)
+
+# Tab names (also used for the matching sidebar sections and in-app hints)
+TAB_SUMMARY = "Summary"
+TAB_QC_METRICS = "QC Metrics"
+TAB_MORPHOLOGY_IF = "Morphology IF"
+TAB_MORPHOLOGY_ANALYSIS = "Morphology Analysis"
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +142,7 @@ SPATIAL_CATEGORY_COLORS = [
 
 
 # ---------------------------------------------------------------------------
-# Image QC (pseudo-mIF composite)
+# Morphology IF tab (pseudo-IF composite)
 # ---------------------------------------------------------------------------
 # The composite is rebuilt from per-cell mean channel intensities (Mean.* columns)
 # at cell centroids; it is not the raw image. Each cell is drawn as a Gaussian blob
@@ -894,7 +912,7 @@ qc_preset_select.param.watch(on_qc_preset_changed, "value")
 apply_qc_button.on_click(apply_qc_thresholds)
 
 
-# --- Image QC channels ---
+# --- Morphology IF channels ---
 class ImageChannelSettings(param.Parameterized):
     """Display settings per marker channel: list of {name, color, visible, gain}."""
 
@@ -1024,7 +1042,7 @@ clustering_status_pane = pn.pane.Alert("", alert_type="info", visible=False, siz
 
 
 def set_clustering_status(message: str, level: str = "info") -> None:
-    """Status shown both in the sidebar and in the Analysis tab, next to the Apply button."""
+    """Status shown both in the sidebar and in the Morphology Analysis tab, next to the Apply button."""
     set_status(message, level)
     clustering_status_pane.object = message
     clustering_status_pane.alert_type = level
@@ -2167,6 +2185,13 @@ def build_run_info(df: pd.DataFrame | None, filename: str, thr: QCThresholds, de
     if thr.preset != detected_panel:
         preset_desc += f" — detected panel: {detected_panel}"
     items.append(("QC preset", f"{preset_desc}. {QC_PRESET_NOTES.get(thr.preset, '')}"))
+    if has_analysis_results(df):
+        a = df.attrs
+        analysis = (f"{a.get('cluster_algorithm', 'MiniBatchKMeans')}, {a.get('kmeans_n_clusters')} clusters "
+                    f"(see the {TAB_MORPHOLOGY_ANALYSIS} tab)")
+    else:
+        analysis = f"Not run (optional; reports only include the {TAB_MORPHOLOGY_ANALYSIS} tab when it is)"
+    items.append(("Morphology analysis", analysis))
     items.append(("Report generated", f"{datetime.now():%Y-%m-%d %H:%M}"))
 
     rows = "".join(
@@ -2326,7 +2351,7 @@ def build_image_qc_composite(data_revision: int, fov: str, channels: list[dict],
         f"not the raw image. Each channel is scaled to the {IMAGE_QC_PERCENTILES[0]:g}–{IMAGE_QC_PERCENTILES[1]:g}th "
         "percentile of its cell intensities."
         + (f" Hidden channels: {', '.join(hidden)}." if hidden else "")
-        + " Change colours, brightness and visibility under **Image QC → Channels** in the sidebar.",
+        + f" Change colours, brightness and visibility under **{TAB_MORPHOLOGY_IF} → Channels** in the sidebar.",
         sizing_mode="stretch_width",
         styles={"color": "#6b7280", "font-size": "12px"},
     )
@@ -2433,22 +2458,26 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
 
 
 def build_summary_tab(views: Mapping[str, object]) -> pn.Column:
+    # Run Information sits left of QC Checks when there is room, and above it when the
+    # window is too narrow and the row wraps.
+    checks_and_info = responsive_flexbox(
+        flex_item(pn.pane.Markdown("### Run Information"), views["run_info"], min_width=380, grow=2),
+        flex_item(pn.pane.Markdown("### QC Checks"), views["qc_checks"], min_width=600, grow=3),
+        gap=FLEX_GAP_WIDE,
+    )
     return pn.Column(
-        pn.pane.Markdown("### Run Information"),
-        views["run_info"],
         pn.pane.Markdown("### Key QC Metrics"),
         views["indicators"],
         views["qc_flag_cards"],
         pn.pane.Markdown("### Spatial Sample Plots"),
         views["linked_spatial_views"],
-        pn.pane.Markdown("### QC Checks"),
-        views["qc_checks"],
+        checks_and_info,
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
     )
 
 
-def build_details_tab(views: Mapping[str, object]) -> pn.Column:
+def build_qc_metrics_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
         pn.pane.Markdown("### Cell Metrics"),
         responsive_flexbox(
@@ -2473,9 +2502,9 @@ def build_details_tab(views: Mapping[str, object]) -> pn.Column:
     )
 
 
-def build_image_qc_tab(views: Mapping[str, object]) -> pn.Column:
+def build_morphology_if_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
-        pn.pane.Markdown("### Fluorescent Markers (pseudo-mIF composite)"),
+        pn.pane.Markdown("### Pseudo-IF Composite of Morphology Markers"),
         views["image_qc_spatial"],
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
@@ -2497,11 +2526,11 @@ def analysis_run_summary(df: pd.DataFrame | None) -> pn.viewable.Viewable:
     )
 
 
-def build_analysis_tab(views: Mapping[str, object], report_mode: bool = False) -> pn.Column:
+def build_morphology_analysis_tab(views: Mapping[str, object], report_mode: bool = False) -> pn.Column:
     # Controls only in the live app: a static report cannot run anything.
     controls = [] if report_mode else [clustering_card, clustering_status_pane]
     return pn.Column(
-        pn.pane.Markdown("### Morphology-marker Analysis: PCA &amp; Clustering"),
+        pn.pane.Markdown("### Morphology Analysis: PCA &amp; Clustering"),
         pn.pane.Alert(
             "**Exploratory only.** Clusters are computed from the per-cell mean intensity of the morphology/IF "
             "staining channels (`Mean.*` columns), not from gene expression, so they are **not cell types**. "
@@ -2553,13 +2582,14 @@ def build_analysis_tab(views: Mapping[str, object], report_mode: bool = False) -
 
 def create_tabs(views: Mapping[str, object], report_mode: bool = False) -> pn.Tabs:
     tabs = [
-        ("Summary", build_summary_tab(views)),
-        ("Run Details", build_details_tab(views)),
-        ("Image QC", build_image_qc_tab(views)),
+        (TAB_SUMMARY, build_summary_tab(views)),
+        (TAB_QC_METRICS, build_qc_metrics_tab(views)),
+        (TAB_MORPHOLOGY_IF, build_morphology_if_tab(views)),
     ]
-    # Static reports only include the Analysis tab when clustering was actually run.
+    # Static reports only include the analysis tab when clustering was actually run
+    # (the Run Information table says so when it was not).
     if not report_mode or has_analysis_results(state.data):
-        tabs.append(("Analysis", build_analysis_tab(views, report_mode=report_mode)))
+        tabs.append((TAB_MORPHOLOGY_ANALYSIS, build_morphology_analysis_tab(views, report_mode=report_mode)))
     return pn.Tabs(
         *tabs,
         dynamic=False,
@@ -2589,6 +2619,64 @@ def title_pane():
     return pn.bind(lambda filename: pn.pane.Markdown(f"## Loaded Object: {filename}"), state.param.filename)
 
 
+def logo_data_uri() -> str | None:
+    """The logo as a data URI, so static reports stay a single self-contained file."""
+    try:
+        return "data:image/svg+xml;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode("ascii")
+    except OSError:
+        LOGGER.warning("Logo not found at %s; header shown without it.", LOGO_PATH)
+        return None
+
+
+def brand_header(report_mode: bool) -> pn.pane.HTML:
+    """Logo, 'SPOT' with the full name underneath, and a LIVE / STATIC REPORT badge."""
+    logo = logo_data_uri()
+    logo_html = f"<img src='{logo}' alt='' style='height:44px;width:44px;display:block'>" if logo else ""
+    badge = "STATIC REPORT" if report_mode else "LIVE"
+    return pn.pane.HTML(
+        f"""
+        <div style="display:flex;align-items:center;gap:12px;color:{BRAND_NAVY}">
+          <a href="{SITE_URL}" target="_blank" rel="noopener"
+             style="display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none">
+            {logo_html}
+            <span style="display:flex;flex-direction:column;line-height:1">
+              <span style="font-size:28px;font-weight:800;letter-spacing:0.02em">{APP_NAME}</span>
+              <span style="font-size:12.5px;font-weight:500;margin-top:3px">{APP_SUBTITLE}</span>
+            </span>
+          </a>
+          <span style="background:{BRAND_NAVY};color:{BRAND_YELLOW};font-size:11px;font-weight:700;
+                       letter-spacing:0.06em;padding:3px 9px;border-radius:999px;align-self:center">{badge}</span>
+        </div>
+        """,
+        margin=(4, 0),
+    )
+
+
+# The template's own title links are replaced by brand_header; the burger icon is
+# redrawn in navy because the default white one is hard to see on the yellow header.
+HEADER_CSS = f"""
+#header .app-header {{ display: none; }}
+#header.navbar {{
+  --bs-navbar-toggler-icon-bg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Cpath stroke='%23{BRAND_NAVY[1:]}' stroke-width='2' stroke-linecap='round' d='M4 7h22M4 15h22M4 23h22'/%3E%3C/svg%3E");
+}}
+"""
+
+
+def styled_template(report_mode: bool, **kwargs) -> pn.template.BootstrapTemplate:
+    template = pn.template.BootstrapTemplate(
+        title=f"{APP_NAME} — {APP_SUBTITLE}",  # browser tab title; the visible header is brand_header
+        header=[brand_header(report_mode)],
+        header_background=BRAND_YELLOW,
+        header_color=BRAND_NAVY,
+        busy_indicator=pn.indicators.LoadingSpinner(width=20, height=20, color="dark", bgcolor="dark"),
+        # A local file path: Panel embeds it, so static reports keep the icon too.
+        **({"favicon": str(LOGO_PATH)} if LOGO_PATH.is_file() else {}),
+        **kwargs,
+    )
+    template.config.raw_css.append(HEADER_CSS)
+    return template
+
+
 def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
     """Create the main Panel BootstrapTemplate for the application.
     
@@ -2603,13 +2691,7 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
 
     main = [pn.Column(title_pane(), tabs, sizing_mode="stretch_both")]
     if report_mode:
-        return pn.template.BootstrapTemplate(
-            title="Spatial Profiling Overview Tool [STATIC]",
-            site="POPIDD-SPOT",
-            site_url="https://github.com/IntegratedPathologyUnit-ICR/popidd-spot",
-            header_background="#d4a300",
-            main=main,
-        )
+        return styled_template(report_mode=True, main=main)
 
     sidebar_items = [
         pn.pane.Markdown("### Load Data"),
@@ -2619,7 +2701,7 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
         load_button,
         loaded_filename_pane(),
         views["status_pane"],
-        pn.pane.Markdown("### Summary"),
+        pn.pane.Markdown(f"### {TAB_SUMMARY}"),
         pn.Card(
             fov_select,
             pn.pane.Markdown(
@@ -2643,7 +2725,7 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
             collapsed=True,
             sizing_mode="stretch_width",
         ),
-        pn.pane.Markdown("### Image QC"),
+        pn.pane.Markdown(f"### {TAB_MORPHOLOGY_IF}"),
         pn.Card(
             pn.pane.Markdown(
                 "Colour, brightness and visibility of each channel in the composite. Changes apply immediately."
@@ -2660,15 +2742,7 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
         export_csv_button,
     ]
 
-    return pn.template.BootstrapTemplate(
-        title="Spatial Profiling Overview Tool [LIVE]",
-        site="POPIDD-SPOT",
-        site_url="https://github.com/IntegratedPathologyUnit-ICR/popidd-spot",
-        sidebar=sidebar_items,
-        collapsed_sidebar=True,
-        header_background="#d4a300",
-        main=main,
-    )
+    return styled_template(report_mode=False, sidebar=sidebar_items, collapsed_sidebar=True, main=main)
 
 
 # =============================================================================
@@ -2696,7 +2770,7 @@ def save_as_html(filename: str | os.PathLike | None = None) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     report_template = create_template(report_mode=True)
     try:
-        report_template.save(str(output), resources="cdn")
+        report_template.save(str(output), resources="cdn", title=f"{APP_NAME} report — {output_label()}")
     finally:
         report_doc = report_template._documents[-1] if report_template._documents else None
         if report_doc is not None:
@@ -2800,7 +2874,7 @@ def main() -> None:
     parser.add_argument(
         "--with-analysis",
         action="store_true",
-        help="Run exploratory PCA/clustering on morphology-marker intensities and include the Analysis tab.",
+        help="Run exploratory PCA/clustering on morphology-marker intensities and include the Morphology Analysis tab.",
     )
     parser.add_argument(
         "--export-csv",

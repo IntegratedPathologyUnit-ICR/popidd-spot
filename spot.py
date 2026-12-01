@@ -2178,10 +2178,10 @@ def build_summary_tab(views: Mapping[str, object]) -> pn.Column:
         pn.pane.Markdown("### Key QC Metrics"),
         views["indicators"],
         views["qc_flag_cards"],
-        pn.pane.Markdown("### QC Checks"),
-        views["qc_checks"],
         pn.pane.Markdown("### Spatial Sample Plots"),
         views["linked_spatial_views"],
+        pn.pane.Markdown("### QC Checks"),
+        views["qc_checks"],
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
     )

@@ -20,9 +20,10 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param
-from bokeh.models import ColorBar, CustomJSTickFormatter, FixedTicker, Range1d
+from bokeh.models import BoxZoomTool, ColorBar, CustomJSTickFormatter, FixedTicker, Range1d
 from holoviews import dim
 from matplotlib import colormaps, colors as mcolors
+from scipy.ndimage import gaussian_filter
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -109,6 +110,8 @@ SPATIAL_X_COL = "CenterX_global_px"
 SPATIAL_Y_COL = "CenterY_global_px"
 DEFAULT_SPATIAL_COLOR_BY = "Mean.DAPI"
 SPATIAL_PLOT_GRIDSIZE = 768
+SPATIAL_FRAME_SIZE = 480  # longest side (px) of each side-by-side spatial plot frame
+SPATIAL_SINGLE_FRAME_SIZE = 640  # longest side (px) of a standalone spatial plot frame
 MAX_LIVE_SPATIAL_POINTS = get_total_memory_gb() * 100_000
 MAX_SPATIAL_CATEGORIES = 20
 
@@ -118,6 +121,42 @@ SPATIAL_CATEGORY_COLORS = [
     "#393b79", "#637939", "#8c6d31", "#843c39", "#7b4173",
     "#3182bd", "#31a354", "#756bb1", "#636363", "#e6550d",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Image QC (pseudo-mIF composite)
+# ---------------------------------------------------------------------------
+# The composite is rebuilt from per-cell mean channel intensities (Mean.* columns)
+# at cell centroids; it is not the raw image. Each cell is drawn as a Gaussian blob
+# with sigma = its typical radius, and channels are blended additively on black.
+IMAGE_QC_RESOLUTIONS = (512, 1024, 2048)  # pixels along the longer side
+IMAGE_QC_DEFAULT_RESOLUTION = 1024
+IMAGE_QC_PERCENTILES = (1.0, 99.5)  # per-channel display range (of cell intensities)
+IMAGE_QC_MIN_SIGMA = 0.6  # blob sigma floor, in output pixels
+IMAGE_QC_FRAME_SIZE = 800  # on-screen size (px) of the longer side of the image frame
+
+# Default (colour, gain, visible) per channel, matched case-insensitively on the name after "Mean.".
+# Follows Bruker's CosMx CellComposite convention: PanCK green, CD45/GFAP red, CD68/CK8_18 yellow,
+# DAPI blue. Like CellComposite, the membrane stain (B2M/CD298) is hidden by default: it stains every
+# cell and, with one value per cell and no sub-cellular detail, mostly duplicates DAPI. It is preset to
+# magenta for when it is switched on. Alternative names cover other CosMx kits and export naming.
+_MEMBRANE = ("#ff00ff", 1.0, False)
+IMAGE_CHANNEL_DEFAULTS = {
+    "dapi": ("#0000ff", 1.0, True),
+    "dna": ("#0000ff", 1.0, True),
+    "panck": ("#00ff00", 1.0, True),
+    "cd45": ("#ff0000", 1.0, True),
+    "gfap": ("#ff0000", 1.0, True),
+    "cd68": ("#ffff00", 1.0, True),
+    "ck8_18": ("#ffff00", 1.0, True),
+    "cd68_ck8_18": ("#ffff00", 1.0, True),
+    "membrane": _MEMBRANE,
+    "cd298": _MEMBRANE,
+    "b2m": _MEMBRANE,
+    "cd298_b2m": _MEMBRANE,
+}
+# Unrecognised channels (shown by default): colours not used by the convention above.
+IMAGE_CHANNEL_FALLBACK_COLORS = ("#00ffff", "#ff8000", "#ffffff", "#8000ff", "#ff0080")
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +489,7 @@ def clear_data_caches() -> None:
     cached_filtered_df.cache_clear()
     cached_cell_stats.cache_clear()
     _column_lookup.cache_clear()
+    cached_channel_grids.cache_clear()
 
 
 def set_status(message: str = "", level: str = "info") -> None:
@@ -854,6 +894,76 @@ qc_preset_select.param.watch(on_qc_preset_changed, "value")
 apply_qc_button.on_click(apply_qc_thresholds)
 
 
+# --- Image QC channels ---
+class ImageChannelSettings(param.Parameterized):
+    """Display settings per marker channel: list of {name, color, visible, gain}."""
+
+    channels = param.List(default=[])
+
+
+image_settings = ImageChannelSettings()
+image_resolution_select = pn.widgets.Select(
+    name="Image resolution (pixels, long side)",
+    options=list(IMAGE_QC_RESOLUTIONS),
+    value=IMAGE_QC_DEFAULT_RESOLUTION,
+)
+image_channel_controls = pn.Column(sizing_mode="stretch_width", margin=0)
+
+
+def channel_label(marker_col: str) -> str:
+    return marker_col.split(".", 1)[1] if "." in marker_col else marker_col
+
+
+def default_channel_settings(marker_cols: list[str]) -> list[dict]:
+    """Sensible mIF-style defaults; unrecognised channels get distinct fallback colours."""
+    settings, fallback_i = [], 0
+    for m in marker_cols:
+        color, gain, visible = IMAGE_CHANNEL_DEFAULTS.get(channel_label(m).lower(), (None, 1.0, True))
+        if color is None:
+            color = IMAGE_CHANNEL_FALLBACK_COLORS[fallback_i % len(IMAGE_CHANNEL_FALLBACK_COLORS)]
+            fallback_i += 1
+        settings.append({"name": m, "color": color, "visible": visible, "gain": gain})
+    return settings
+
+
+def _update_channel(name: str, key: str, value) -> None:
+    image_settings.channels = [dict(c, **{key: value}) if c["name"] == name else c for c in image_settings.channels]
+
+
+def _channel_control(setting: dict) -> pn.Column:
+    name = setting["name"]
+    visible = pn.widgets.Checkbox(name=channel_label(name), value=setting["visible"], width=110, margin=(12, 5, 0, 5))
+    color = pn.widgets.ColorPicker(value=setting["color"], width=60, margin=(0, 5))
+    gain = pn.widgets.FloatSlider(
+        name="Brightness", start=0, end=3, step=0.1, value=setting["gain"], sizing_mode="stretch_width", margin=(0, 5)
+    )
+    visible.param.watch(lambda e: _update_channel(name, "visible", e.new), "value")
+    color.param.watch(lambda e: _update_channel(name, "color", e.new), "value")
+    gain.param.watch(lambda e: _update_channel(name, "gain", e.new), "value")
+    return pn.Column(pn.Row(visible, color, margin=0), gain, sizing_mode="stretch_width", margin=(0, 0, 8, 0))
+
+
+def sync_image_channel_widgets(*_) -> None:
+    """Rebuild the channel controls when a dataset with a different set of channels is loaded."""
+    markers = get_marker_columns(state.data)
+    if markers == [c["name"] for c in image_settings.channels]:
+        return  # same channels: keep the user's choices
+    settings = default_channel_settings(markers)
+    image_channel_controls.objects = [_channel_control(s) for s in settings] or [
+        pn.pane.Markdown("No marker intensity (`Mean.*`) columns in this dataset.")
+    ]
+    image_settings.channels = settings
+
+
+def reset_image_channels(event=None) -> None:
+    image_settings.channels = []
+    sync_image_channel_widgets()
+
+
+reset_channels_button = pn.widgets.Button(name="Reset channel defaults", icon="refresh", button_type="light")
+reset_channels_button.on_click(reset_image_channels)
+
+
 def get_uploaded_csv() -> tuple[str | None, str | bytes | None]:
     uploads = file_dropper.value or {}
     if len(uploads) != 1:
@@ -892,6 +1002,17 @@ file_dropper.param.watch(on_file_selected, "value")
 load_button.on_click(load_selected_dataset)
 
 
+def has_analysis_results(df: pd.DataFrame | None) -> bool:
+    return (
+        df is not None
+        and not df.empty
+        and "PC1" in df.columns
+        and "PC2" in df.columns
+        and "cluster" in df.columns
+        and "pca_variance_explained" in df.attrs
+    )
+
+
 # --- Clustering ---
 apply_clustering_button = pn.widgets.Button(
     name="Apply Clustering",
@@ -899,6 +1020,15 @@ apply_clustering_button = pn.widgets.Button(
     icon="play",
     disabled=False,
 )
+clustering_status_pane = pn.pane.Alert("", alert_type="info", visible=False, sizing_mode="stretch_width")
+
+
+def set_clustering_status(message: str, level: str = "info") -> None:
+    """Status shown both in the sidebar and in the Analysis tab, next to the Apply button."""
+    set_status(message, level)
+    clustering_status_pane.object = message
+    clustering_status_pane.alert_type = level
+    clustering_status_pane.visible = bool(message)
 
 
 # =============================================================================
@@ -909,7 +1039,7 @@ apply_clustering_button = pn.widgets.Button(
 def apply_clustering_to_state(event=None) -> None:
     """Compute PCA/clustering once on full state.data and merge results back."""
     if state.data is None or state.data.empty:
-        set_status("No data loaded. Cannot compute clustering.", "warning")
+        set_clustering_status("No data loaded. Cannot compute clustering.", "warning")
         return
 
     n_clusters = kmeans_n_clusters_slider.value
@@ -918,7 +1048,7 @@ def apply_clustering_to_state(event=None) -> None:
 
     try:
         apply_clustering_button.disabled = True
-        set_status("Computing PCA and MiniBatchKMeans clustering...", "info")
+        set_clustering_status("Computing PCA and MiniBatchKMeans clustering...", "info")
 
         enriched_df = compute_pca_clustering(
             state.data,
@@ -934,23 +1064,49 @@ def apply_clustering_to_state(event=None) -> None:
         n_excluded = enriched_df.attrs.get("n_excluded_incomplete_cells", None)
 
         if n_used is not None and n_excluded is not None:
-            set_status(
+            set_clustering_status(
                 f"Clustering complete. Generated {found_clusters} clusters using "
                 f"{n_used:,} complete-case cells; excluded {n_excluded:,} incomplete cells.",
                 "success",
             )
         else:
-            set_status(f"Clustering complete. Generated {found_clusters} clusters.", "success")
+            set_clustering_status(f"Clustering complete. Generated {found_clusters} clusters.", "success")
 
     except Exception as exc:
         LOGGER.exception("Error applying clustering")
-        set_status(f"Error during clustering: {exc}", "danger")
+        set_clustering_status(f"Error during clustering: {exc}", "danger")
 
     finally:
         apply_clustering_button.disabled = False
 
 
 apply_clustering_button.on_click(apply_clustering_to_state)
+
+clustering_card = pn.Card(
+    pn.pane.Markdown(
+        "Exploratory MiniBatchKMeans clustering of PCA-reduced morphology-marker (IF) intensities. Defaults:\n\n"
+        f"- `n_clusters={KMEANS_N_CLUSTERS_DEFAULT}` balances phenotypic resolution and interpretability.\n"
+        f"- `batch_size={KMEANS_BATCH_SIZE_DEFAULT:,}` gives stable mini-batch updates while remaining memory efficient.\n"
+        f"- `max_iter={KMEANS_MAX_ITER_DEFAULT}` is a practical speed/convergence trade-off for interactive use.",
+        sizing_mode="stretch_width",
+    ),
+    pn.FlexBox(
+        kmeans_n_clusters_slider, kmeans_batch_size_slider, kmeans_max_iter_slider,
+        flex_wrap="wrap", sizing_mode="stretch_width",
+    ),
+    apply_clustering_button,
+    title="Clustering parameters",
+    collapsed=False,
+    sizing_mode="stretch_width",
+)
+
+
+def sync_clustering_card(*_) -> None:
+    """Expanded while there are no results (so the tab starts with 'run'), collapsed once there are."""
+    has_results = has_analysis_results(state.data)
+    clustering_card.collapsed = has_results
+    if not has_results:
+        clustering_status_pane.visible = False
 
 
 def compute_fov_summary(df: pd.DataFrame | None) -> pd.DataFrame:
@@ -1086,6 +1242,76 @@ def cached_cell_stats(data_revision: int, fov: str) -> dict[str, float | int | N
 
 
 
+def compute_channel_grids(df: pd.DataFrame | None, resolution: int) -> dict | None:
+    """Rasterise per-cell Mean.* intensities into one smoothed image per channel.
+
+    Each channel is scaled to the IMAGE_QC_PERCENTILES range of its cell values, binned at
+    cell centroids, and smoothed with normalised convolution (local mean x cell
+    coverage), so each cell appears as a blob of roughly its own size and empty space stays black.
+    The local mean is weighted by cell area, as down-sampling a real image would be (larger cells
+    cover more pixels).
+    """
+    markers = get_marker_columns(df)
+    if not markers or not has_cols(df, SPATIAL_X_COL, SPATIAL_Y_COL):
+        return None
+    x = safe_numeric(df[SPATIAL_X_COL]).to_numpy(float)
+    y = safe_numeric(df[SPATIAL_Y_COL]).to_numpy(float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    if not ok.any():
+        return None
+    x, y = x[ok], y[ok]
+
+    # Cell areas (px) from the base `Area` column: typical radius for blob size, and per-cell weights
+    # (relative to the median, so values stay ~1). Missing areas fall back to equal weights.
+    radius_px = None
+    weights = np.ones_like(x)
+    if "Area" in df.columns:
+        area = safe_numeric(df["Area"]).to_numpy(float)[ok]
+        valid = np.isfinite(area) & (area > 0)
+        if valid.any():
+            median_area = float(np.median(area[valid]))
+            radius_px = float(np.sqrt(median_area / np.pi))
+            weights = np.where(valid, area / median_area, 1.0)
+    pad = radius_px or 0.0
+    x0, x1, y0, y1 = x.min() - pad, x.max() + pad, y.min() - pad, y.max() + pad
+    bin_px = max(x1 - x0, y1 - y0, 1.0) / resolution
+    nx, ny = max(1, int(np.ceil((x1 - x0) / bin_px))), max(1, int(np.ceil((y1 - y0) / bin_px)))
+    ix = np.clip(((x - x0) / bin_px).astype(int), 0, nx - 1)
+    iy = np.clip(((y - y0) / bin_px).astype(int), 0, ny - 1)
+    flat = iy * nx + ix
+
+    sigma = max(IMAGE_QC_MIN_SIGMA, (radius_px or 0.0) / bin_px)
+
+    def smoothed(w=None) -> np.ndarray:
+        return gaussian_filter(np.bincount(flat, weights=w, minlength=nx * ny).reshape(ny, nx).astype(np.float32), sigma)
+
+    count = smoothed()
+    coverage = np.clip(count * 2 * np.pi * sigma**2, 0, 1)  # where cells are (unweighted)
+    weight_sum = smoothed(weights)
+    has_cells = weight_sum > 1e-9
+
+    grids = {}
+    for m in markers:
+        v = safe_numeric(df[m]).to_numpy(float)[ok]
+        finite = v[np.isfinite(v)]
+        if finite.size == 0:
+            continue
+        lo, hi = np.percentile(finite, IMAGE_QC_PERCENTILES)
+        scaled = np.nan_to_num(np.clip((v - lo) / (hi - lo), 0, 1) if hi > lo else np.zeros_like(v))
+        summed = smoothed(weights * scaled)
+        local_mean = np.divide(summed, weight_sum, out=np.zeros_like(summed), where=has_cells)
+        grids[m] = (local_mean * coverage).astype(np.float32)
+    if not grids:
+        return None
+    return {"grids": grids, "bounds": (x0, y0, x0 + nx * bin_px, y0 + ny * bin_px), "n_cells": int(ok.sum())}
+
+
+@lru_cache(maxsize=8)
+def cached_channel_grids(data_revision: int, fov: str, resolution: int) -> dict | None:
+    """Channel images, keyed by data revision, FOV and resolution (recolouring reuses them)."""
+    return compute_channel_grids(cached_filtered_df(data_revision, fov), int(resolution))
+
+
 def compute_pca_clustering(
     df: pd.DataFrame,
     n_clusters: int = KMEANS_N_CLUSTERS_DEFAULT,
@@ -1196,11 +1422,15 @@ def compute_pca_clustering(
 
 state.param.watch(update_fov_options, "data_revision")
 state.param.watch(update_colorby_options, "data_revision")
+state.param.watch(sync_image_channel_widgets, "data_revision")
+state.param.watch(sync_clustering_card, "data_revision")
 
 _default_df, _default_name = load_default_data()
 set_data(_default_df, _default_name)
 update_fov_options()
 update_colorby_options()
+sync_image_channel_widgets()
+sync_clustering_card()
 
 filtered_df = pn.bind(cached_filtered_df, state.param.data_revision, fov_select)
 cell_stats = pn.bind(cached_cell_stats, state.param.data_revision, fov_select)
@@ -1270,13 +1500,6 @@ def plot_box(
     return pn.Column(header, pane, min_height=min_height + (32 if title else 0), min_width=min_width, sizing_mode="stretch_width", styles=styles)
 
 
-def apply_square_aspect_hook(plot, element):
-    fig = plot.state
-    fig.sizing_mode = "scale_width"
-    fig.aspect_ratio = 1
-    fig.match_aspect = True
-
-
 def apply_4_3_aspect_hook(plot, element):
     fig = plot.state
     fig.sizing_mode = "scale_width"
@@ -1290,6 +1513,27 @@ def create_shared_range_hook(x_range, y_range):
         fig.x_range = x_range
         fig.y_range = y_range
     return _hook
+
+
+def spatial_frame_opts(x_range, y_range, longest: int) -> dict:
+    """Fixed frame size with the same data units per screen pixel in x and y (no stretching).
+
+    Bokeh's figure-level aspect_ratio includes axes/toolbar/colorbar, and match_aspect is ignored
+    with the fixed ranges used here, so the frame (plot area) is sized explicitly instead.
+    """
+    frame_w, frame_h = image_frame_size(x_range.end - x_range.start, y_range.end - y_range.start, longest)
+    return {"frame_width": frame_w, "frame_height": frame_h, "responsive": False}
+
+
+def spatial_tools(*extra) -> list:
+    """Navigation tools for spatial plots; box zoom keeps the x/y scale equal."""
+    return [*extra, "pan", "wheel_zoom", BoxZoomTool(match_aspect=True), "reset", "save"]
+
+
+def fixed_plot_box(plot, title: str | None = None) -> pn.Column:
+    """Card-free wrapper that keeps a plot at its own fixed size (no scale_width stretching)."""
+    header = pn.pane.Markdown(f"#### {title}", margin=(0, 0, 6, 0)) if title else pn.Spacer(height=0)
+    return pn.Column(header, pn.pane.HoloViews(plot, sizing_mode="fixed", linked_axes=False, margin=0), margin=0)
 
 
 def compute_shared_spatial_ranges(df: pd.DataFrame | None, pad_frac: float = 0.02):
@@ -1448,7 +1692,7 @@ def update_fov_scatter_colorbar_labels(plot, element):
         cb.title = fov_colorbar_title(state.qc_thresholds.fov_counts_metric)
 
 
-def build_fov_scatter_plot(df: pd.DataFrame | None, extra_hooks: list | None = None):
+def build_fov_scatter_plot(df: pd.DataFrame | None, ranges: tuple | None = None, frame_size: int = SPATIAL_FRAME_SIZE):
     """FOV map coloured by mean/median transcripts per cell (as used by the FOV QC rule); size = neg-probe proportion."""
     if df is None or df.empty:
         return None
@@ -1493,7 +1737,10 @@ def build_fov_scatter_plot(df: pd.DataFrame | None, extra_hooks: list | None = N
             "counts_twoslope", "bubble_size", "color_vmin", "color_vmax", "color_vcenter",
         ],
     )
-    hooks = [apply_square_aspect_hook, update_fov_scatter_colorbar_labels, *(extra_hooks or [])]
+    x_range, y_range = ranges if ranges is not None else compute_shared_spatial_ranges(df)
+    if x_range is None:
+        return None
+    hooks = [update_fov_scatter_colorbar_labels, create_shared_range_hook(x_range, y_range)]
     return points.opts(
         color="counts_twoslope",
         marker="square",
@@ -1506,18 +1753,24 @@ def build_fov_scatter_plot(df: pd.DataFrame | None, extra_hooks: list | None = N
         line_color=None,
         xlabel="Mean FOV X Position (pixels)",
         ylabel="Mean FOV Y Position (pixels)",
-        tools=PLOT_TOOLS,
+        tools=spatial_tools("hover", "box_select", "lasso_select"),
+        default_tools=[],
         toolbar="above",
         active_tools=["wheel_zoom"],
-        responsive=True,
-        data_aspect=1,
         framewise=True,
+        **spatial_frame_opts(x_range, y_range, frame_size),
         title="FOV Spatial Plot",
         hooks=hooks,
     )
 
 
-def build_spatial_plot(df: pd.DataFrame | None, color_by: str = DEFAULT_SPATIAL_COLOR_BY, sample: bool = False, extra_hooks: list | None = None):
+def build_spatial_plot(
+    df: pd.DataFrame | None,
+    color_by: str = DEFAULT_SPATIAL_COLOR_BY,
+    sample: bool = False,
+    ranges: tuple | None = None,
+    frame_size: int = SPATIAL_FRAME_SIZE,
+):
     if not has_cols(df, SPATIAL_X_COL, SPATIAL_Y_COL):
         return panel_message("No spatial data available.")
     if color_by not in df.columns:
@@ -1552,7 +1805,7 @@ def build_spatial_plot(df: pd.DataFrame | None, color_by: str = DEFAULT_SPATIAL_
             xlabel="X Position (pixels)",
             ylabel="Y Position (pixels)",
             title=f"Cell Spatial Plot — mean {color_by}{sample_note}",
-            tools=["hover", "pan", "wheel_zoom", "box_zoom", "reset"],
+            tools=spatial_tools("hover"),
             **plot_kwargs(),
         )
     else:
@@ -1577,17 +1830,18 @@ def build_spatial_plot(df: pd.DataFrame | None, color_by: str = DEFAULT_SPATIAL_
             xlabel="X Position (pixels)",
             ylabel="Y Position (pixels)",
             title=f"Cell Spatial Plot — majority {color_by}{sample_note}",
-            tools=["hover", "pan", "wheel_zoom", "box_zoom", "reset"],
+            tools=spatial_tools("hover"),
             **plot_kwargs(),
         )
 
+    x_range, y_range = ranges if ranges is not None else compute_shared_spatial_ranges(plot_df)
     return main.opts(
         toolbar="above",
         active_tools=["wheel_zoom"],
+        default_tools=[],
         shared_axes=True,
-        responsive=True,
-        data_aspect=1,
-        hooks=[apply_square_aspect_hook, *(extra_hooks or [])],
+        hooks=[create_shared_range_hook(x_range, y_range)],
+        **spatial_frame_opts(x_range, y_range, frame_size),
     ).clone()
 
 
@@ -1750,12 +2004,12 @@ def plot_pca_scatter_raw(df: pd.DataFrame | None):
 def build_spatial_plot_by_cluster(df: pd.DataFrame | None) -> object:
     """Build spatial plot coloured by majority cluster labels."""
     if df is None or df.empty:
-        return panel_message("No cluster data available. Click Apply Clustering first.")
+        return panel_message("No cluster data available. Run clustering with the parameters at the top of this tab.")
 
     cluster_col = "cluster"
 
     if cluster_col not in df.columns:
-        return panel_message("No cluster data available. Click Apply Clustering first.")
+        return panel_message("No cluster data available. Run clustering with the parameters at the top of this tab.")
 
     if not has_cols(df, SPATIAL_X_COL, SPATIAL_Y_COL):
         return panel_message("No spatial coordinates available.")
@@ -1773,6 +2027,7 @@ def build_spatial_plot_by_cluster(df: pd.DataFrame | None) -> object:
         plot_df,
         color_by="cluster_label",
         sample=False,
+        frame_size=SPATIAL_SINGLE_FRAME_SIZE,
     )
 
 def fov_level_flags(df: pd.DataFrame | None) -> pd.DataFrame:
@@ -1981,108 +2236,113 @@ def build_boxed_spatial_cluster_plot(df: pd.DataFrame | None):
     if isinstance(plot, pn.viewable.Viewable):
         return plot
 
-    return plot_box(
-        plot,
-        aspect_ratio=1,
-        title="Spatial Cluster Map",
-        min_width=PLOT_PANEL_MIN_WIDTH,
-        max_width=800
-    )
+    return fixed_plot_box(plot, title="Spatial Cluster Map")
 
 
 def build_linked_spatial_views(df: pd.DataFrame | None, color_by: str, *, report_mode: bool):
     if df is None or df.empty:
         return panel_message("No spatial data available.")
-    x_range, y_range = compute_shared_spatial_ranges(df)
-    hooks = [create_shared_range_hook(x_range, y_range)] if x_range is not None and y_range is not None else []
-    fov_plot = build_fov_scatter_plot(df, extra_hooks=hooks)
-    spatial = build_spatial_plot(df, color_by=color_by, sample=not report_mode, extra_hooks=hooks)
+    # Both plots share the same ranges (linked pan/zoom) and the same fixed, undistorted frame.
+    ranges = compute_shared_spatial_ranges(df)
+    if ranges[0] is None:
+        return panel_message("No spatial data available.")
+    fov_plot = build_fov_scatter_plot(df, ranges=ranges)
+    spatial = build_spatial_plot(df, color_by=color_by, sample=not report_mode, ranges=ranges)
     if fov_plot is None or spatial is None:
         return panel_message("No spatial data available.")
-    return responsive_flexbox(
-        flex_item(plot_box(fov_plot, aspect_ratio=4 / 3, max_width=600, min_width=PLOT_PANEL_MIN_WIDTH), min_width=PLOT_PANEL_MIN_WIDTH, grow=1, allow_shrink_below_min=True),
-        flex_item(plot_box(spatial, aspect_ratio=4 / 3, max_width=600, min_width=PLOT_PANEL_MIN_WIDTH), min_width=PLOT_PANEL_MIN_WIDTH, grow=1, allow_shrink_below_min=True),
-        gap=FLEX_GAP_WIDE,
+    spatial_box = spatial if isinstance(spatial, pn.viewable.Viewable) else fixed_plot_box(spatial)
+    return responsive_flexbox(fixed_plot_box(fov_plot), spatial_box, gap=FLEX_GAP_WIDE)
+
+
+def hex_to_rgb(color: str) -> np.ndarray:
+    return np.array(mcolors.to_rgb(color), dtype=np.float32)
+
+
+def composite_channels(grids: dict[str, np.ndarray], channels: list[dict]) -> np.ndarray:
+    """Additive blend of the visible channels in their colours, clipped to [0, 1]."""
+    shape = next(iter(grids.values())).shape
+    rgb = np.zeros((*shape, 3), dtype=np.float32)
+    for ch in channels:
+        if ch["visible"] and ch["name"] in grids and ch["gain"] > 0:
+            rgb += np.clip(grids[ch["name"]] * ch["gain"], 0, 1)[..., None] * hex_to_rgb(ch["color"])
+    return np.clip(rgb, 0, 1)
+
+
+def channel_legend(channels: list[dict], grids: dict) -> pn.pane.HTML:
+    chips = []
+    for c in channels:
+        if not (c["visible"] and c["name"] in grids and c["gain"] > 0):
+            continue
+        swatch = (
+            f"<span style='width:14px;height:14px;border-radius:3px;background:{html.escape(c['color'])};"
+            "box-shadow:0 0 0 1px rgba(0,0,0,.25)'></span>"
+        )
+        gain = "" if c["gain"] == 1 else f" <span style='color:#999'>×{c['gain']:g}</span>"
+        chips.append(
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin:0 14px 4px 0'>"
+            f"{swatch}{html.escape(channel_label(c['name']))}{gain}</span>"
+        )
+    body = "".join(chips) or "No channels selected."
+    return pn.pane.HTML(f"<div style='font-size:13px'>{body}</div>", sizing_mode="stretch_width")
+
+
+def image_frame_size(width: float, height: float, longest: int = IMAGE_QC_FRAME_SIZE) -> tuple[int, int]:
+    """Frame (plot area) size in screen pixels with exactly the data's width:height ratio."""
+    if width <= 0 or height <= 0:
+        return longest, longest
+    if width >= height:
+        return longest, max(1, round(longest * height / width))
+    return max(1, round(longest * width / height)), longest
+
+
+def build_image_qc_composite(data_revision: int, fov: str, channels: list[dict], resolution: int) -> pn.viewable.Viewable:
+    """Single pseudo-multiplex-IF image of all marker channels."""
+    data = cached_channel_grids(data_revision, fov, int(resolution))
+    if data is None:
+        return panel_message("No marker intensity (`Mean.*`) or spatial coordinate columns available.")
+    grids = data["grids"]
+    channels = [c for c in channels if c["name"] in grids] or default_channel_settings(list(grids))
+    rgb = composite_channels(grids, channels)
+    x0, y0, x1, y1 = data["bounds"]
+    # Fixed frame size in the data's exact width:height ratio, so one data unit is the same number
+    # of screen pixels in x and y (no stretching). Bokeh's figure-level aspect_ratio would include
+    # axes and toolbar, and match_aspect has no effect with the fixed ranges HoloViews sets.
+    frame_w, frame_h = image_frame_size(x1 - x0, y1 - y0)
+    image = hv.RGB(np.flipud(rgb), bounds=(x0, y0, x1, y1)).opts(
+        xlabel="X Position (pixels)",
+        ylabel="Y Position (pixels)",
+        tools=["pan", "wheel_zoom", BoxZoomTool(match_aspect=True), "reset", "save"],
+        default_tools=[],
+        active_tools=["wheel_zoom"],
+        toolbar="above",
+        bgcolor="black",
+        frame_width=frame_w,
+        frame_height=frame_h,
+        responsive=False,
+    )
+    hidden = [channel_label(c["name"]) for c in channels if not c["visible"] or c["gain"] <= 0]
+    note = pn.pane.Markdown(
+        f"Pseudo-image rebuilt from per-cell **mean** channel intensities at {data['n_cells']:,} cell centroids, "
+        f"not the raw image. Each channel is scaled to the {IMAGE_QC_PERCENTILES[0]:g}–{IMAGE_QC_PERCENTILES[1]:g}th "
+        "percentile of its cell intensities."
+        + (f" Hidden channels: {', '.join(hidden)}." if hidden else "")
+        + " Change colours, brightness and visibility under **Image QC → Channels** in the sidebar.",
+        sizing_mode="stretch_width",
+        styles={"color": "#6b7280", "font-size": "12px"},
+    )
+    return pn.Column(
+        channel_legend(channels, grids),
+        pn.pane.HoloViews(image, sizing_mode="fixed", linked_axes=False, margin=0),
+        note,
+        sizing_mode="stretch_width",
     )
 
-
-def build_image_qc_spatial_views(
-    df: pd.DataFrame | None,
-    *,
-    report_mode: bool) -> pn.viewable.Viewable:
-    """Build linked spatial plots for all image QC marker channels with identical plot sizes."""
-
-    if df is None or df.empty:
-        return panel_message("No image QC data available.")
-
-    max_cols = get_marker_columns(df)
-    if not max_cols:
-        return panel_message("No marker columns found.")
-
-    x_range, y_range = compute_shared_spatial_ranges(df)
-    extra_hooks = []
-    if x_range is not None and y_range is not None:
-        extra_hooks.append(create_shared_range_hook(x_range, y_range))
-
-    plots = []
-    for marker_col in max_cols:
-        plot = build_spatial_plot(
-            df,
-            color_by=marker_col,
-            sample=not report_mode,
-            extra_hooks=extra_hooks,
-        )
-
-        if isinstance(plot, pn.viewable.Viewable):
-            plots.append(
-                pn.Column(
-                plot,
-                width=PLOT_PANEL_MIN_WIDTH,
-                height=int(0.8*PLOT_PANEL_MIN_WIDTH),
-                sizing_mode="fixed",
-                styles={
-                    "flex": f"0 0 {PLOT_PANEL_MIN_WIDTH}px",
-                    "width": f"{PLOT_PANEL_MIN_WIDTH}px",
-                    "height": f"{int(0.8*PLOT_PANEL_MIN_WIDTH)}px",
-                },
-                )
-            )
-            continue
-
-        plot = plot.opts(
-        width=PLOT_PANEL_MIN_WIDTH,
-        height=int(0.8*PLOT_PANEL_MIN_WIDTH),
-        responsive=False,
-        )
-
-        plots.append(
-            pn.Column(
-                pn.pane.Markdown(f"#### {marker_col}", margin=(0, 0, 6, 0)),
-                pn.pane.HoloViews(
-                plot,
-                width=PLOT_PANEL_MIN_WIDTH,
-                height=int(0.8*PLOT_PANEL_MIN_WIDTH),
-                sizing_mode="fixed",
-                linked_axes=False,
-                margin=0,
-                ),
-                width=PLOT_PANEL_MIN_WIDTH,
-                sizing_mode="fixed",
-                styles={
-                "flex": f"0 0 {PLOT_PANEL_MIN_WIDTH}px",
-                "width": f"{PLOT_PANEL_MIN_WIDTH}px",
-                "box-sizing": "border-box",
-                },
-            )
-        )
-
-    return responsive_flexbox(*plots, gap=FLEX_GAP_WIDE)
 
 def build_boxed_variance_explained_plot(df: pd.DataFrame | None):
     plot = plot_variance_explained_raw(df)
 
     if plot is None:
-        return panel_message("No PCA variance data available. Click Apply Clustering first.")
+        return panel_message("No PCA variance data available. Run clustering with the parameters at the top of this tab.")
 
     return plot_box(
         plot,
@@ -2095,7 +2355,7 @@ def build_boxed_pca_loadings_heatmap(df: pd.DataFrame | None):
     plot = plot_pca_loadings_heatmap_raw(df)
 
     if plot is None:
-        return panel_message("No PCA loading data available. Click Apply Clustering first.")
+        return panel_message("No PCA loading data available. Run clustering with the parameters at the top of this tab.")
 
     n_markers = 0
     loadings_df = df.attrs.get("pca_loadings") if df is not None else None
@@ -2114,7 +2374,7 @@ def build_boxed_pca_scatter(df: pd.DataFrame | None):
     plot = plot_pca_scatter_raw(df)
 
     if plot is None:
-        return panel_message("No valid complete-case PCA/cluster data available. Click Apply Clustering first.")
+        return panel_message("No valid complete-case PCA/cluster data available. Run clustering with the parameters at the top of this tab.")
 
     return plot_box(
         plot,
@@ -2157,12 +2417,13 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
         "rna_hist": pn.bind(build_boxed_histogram, filtered_df, "nCount_RNA", ""),
         "feature_hist": pn.bind(build_boxed_histogram, filtered_df, "nFeature_RNA", ""),
         "area_hist": pn.bind(build_boxed_histogram, filtered_df, "Area.um2", ""),
-        "image_qc_spatial": pn.bind(build_image_qc_spatial_views, filtered_df,
-            report_mode=report_mode,),
+        "image_qc_spatial": pn.bind(build_image_qc_composite, state.param.data_revision, fov_select,
+            image_settings.param.channels, image_resolution_select),
         "variance_explained_plot": pn.bind(build_boxed_variance_explained_plot, filtered_df),
         "pca_loadings_heatmap": pn.bind(build_boxed_pca_loadings_heatmap, filtered_df),
         "pca_scatter": pn.bind(build_boxed_pca_scatter, filtered_df),
         "spatial_clusters": pn.bind(build_boxed_spatial_cluster_plot, filtered_df),
+        "analysis_run_summary": pn.bind(lambda _rev: analysis_run_summary(state.data), state.param.data_revision),
     }
 
 
@@ -2178,10 +2439,10 @@ def build_summary_tab(views: Mapping[str, object]) -> pn.Column:
         pn.pane.Markdown("### Key QC Metrics"),
         views["indicators"],
         views["qc_flag_cards"],
-        pn.pane.Markdown("### QC Checks"),
-        views["qc_checks"],
         pn.pane.Markdown("### Spatial Sample Plots"),
         views["linked_spatial_views"],
+        pn.pane.Markdown("### QC Checks"),
+        views["qc_checks"],
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
     )
@@ -2214,14 +2475,31 @@ def build_details_tab(views: Mapping[str, object]) -> pn.Column:
 
 def build_image_qc_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
-        pn.pane.Markdown("### Fluorescent Markers"),
-        views["image_qc_spatial"], #This should already return the dynamic flexbox
+        pn.pane.Markdown("### Fluorescent Markers (pseudo-mIF composite)"),
+        views["image_qc_spatial"],
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
     )
 
 
-def build_analysis_tab(views: Mapping[str, object]) -> pn.Column:
+def analysis_run_summary(df: pd.DataFrame | None) -> pn.viewable.Viewable:
+    """One line recording how the clusters shown were produced (kept in static reports)."""
+    if not has_analysis_results(df):
+        return pn.Spacer(height=0)
+    a = df.attrs
+    used, excluded = a.get("n_complete_case_cells"), a.get("n_excluded_incomplete_cells")
+    cells = f" Cells used: {used:,}; excluded (missing marker values): {excluded:,}." if used is not None else ""
+    return pn.pane.Markdown(
+        f"**Clustering run:** {a.get('cluster_algorithm', 'MiniBatchKMeans')} with "
+        f"`n_clusters={a.get('kmeans_n_clusters')}`, `batch_size={a.get('kmeans_batch_size', 0):,}`, "
+        f"`max_iter={a.get('kmeans_max_iter')}`.{cells}",
+        sizing_mode="stretch_width",
+    )
+
+
+def build_analysis_tab(views: Mapping[str, object], report_mode: bool = False) -> pn.Column:
+    # Controls only in the live app: a static report cannot run anything.
+    controls = [] if report_mode else [clustering_card, clustering_status_pane]
     return pn.Column(
         pn.pane.Markdown("### Morphology-marker Analysis: PCA &amp; Clustering"),
         pn.pane.Alert(
@@ -2232,6 +2510,8 @@ def build_analysis_tab(views: Mapping[str, object]) -> pn.Column:
             alert_type="warning",
             sizing_mode="stretch_width",
         ),
+        *controls,
+        views["analysis_run_summary"],
         pn.pane.Markdown("#### Principal Component Analysis"),
         responsive_flexbox(
         flex_item(
@@ -2279,7 +2559,7 @@ def create_tabs(views: Mapping[str, object], report_mode: bool = False) -> pn.Ta
     ]
     # Static reports only include the Analysis tab when clustering was actually run.
     if not report_mode or has_analysis_results(state.data):
-        tabs.append(("Analysis", build_analysis_tab(views)))
+        tabs.append(("Analysis", build_analysis_tab(views, report_mode=report_mode)))
     return pn.Tabs(
         *tabs,
         dynamic=False,
@@ -2339,9 +2619,19 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
         load_button,
         loaded_filename_pane(),
         views["status_pane"],
-        pn.pane.Markdown("### Filters"),
-        fov_select,
-        color_by_select,
+        pn.pane.Markdown("### Summary"),
+        pn.Card(
+            fov_select,
+            pn.pane.Markdown(
+                "The FOV filter applies to every tab.",
+                styles={"color": "#6b7280", "font-size": "12px"},
+                margin=(0, 10),
+            ),
+            color_by_select,
+            title="Filters",
+            collapsed=True,
+            sizing_mode="stretch_width",
+        ),
         pn.Card(
             pn.pane.Markdown(
                 "The preset is chosen from the `Panel` column on load. Edit values and click **Apply** to recompute flags."
@@ -2353,23 +2643,18 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
             collapsed=True,
             sizing_mode="stretch_width",
         ),
-        pn.pane.Markdown("### Clustering Parameters"),
-
-        pn.pane.Markdown(
-            f"""
-            Exploratory clustering of morphology-marker (IF) intensities, not gene expression.
-            Defaults are tuned for fast exploratory clustering of PCA-reduced marker profiles:
-
-            - `n_clusters={KMEANS_N_CLUSTERS_DEFAULT}` balances phenotypic resolution and interpretability.
-            - `batch_size={KMEANS_BATCH_SIZE_DEFAULT:,}` gives stable mini-batch updates while remaining memory efficient.
-            - `max_iter={KMEANS_MAX_ITER_DEFAULT}` provides a practical speed/convergence trade-off for interactive use.
-            """
+        pn.pane.Markdown("### Image QC"),
+        pn.Card(
+            pn.pane.Markdown(
+                "Colour, brightness and visibility of each channel in the composite. Changes apply immediately."
+            ),
+            image_resolution_select,
+            image_channel_controls,
+            reset_channels_button,
+            title="Channels",
+            collapsed=True,
+            sizing_mode="stretch_width",
         ),
-
-        kmeans_n_clusters_slider,
-        kmeans_batch_size_slider,
-        kmeans_max_iter_slider,
-        apply_clustering_button,
         pn.pane.Markdown("### Export"),
         export_html_button,
         export_csv_button,
@@ -2469,17 +2754,6 @@ export_html_button.on_click(on_export_html_clicked)
 export_csv_button.on_click(on_export_csv_clicked)
 
 app = create_template(report_mode=False).servable()
-
-
-def has_analysis_results(df: pd.DataFrame | None) -> bool:
-    return (
-        df is not None
-        and not df.empty
-        and "PC1" in df.columns
-        and "PC2" in df.columns
-        and "cluster" in df.columns
-        and "pca_variance_explained" in df.attrs
-    )
 
 
 def run_default_analysis_for_report() -> None:

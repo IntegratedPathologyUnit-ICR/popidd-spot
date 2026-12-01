@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import html
 import io
 import logging
 import os
 import re
 from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -20,7 +22,7 @@ import panel as pn
 import param
 from bokeh.models import ColorBar, CustomJSTickFormatter, FixedTicker, Range1d
 from holoviews import dim
-from matplotlib import cm, colors as mcolors
+from matplotlib import colormaps, colors as mcolors
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -74,7 +76,9 @@ def get_total_memory_gb() -> int:
 # File Paths
 # ---------------------------------------------------------------------------
 DATA_DIR = Path("input")
-DEFAULT_REPORT_PATH = Path("report/SPOT-qc.html")
+REPORT_DIR = Path("report")
+REPORT_PREFIX = "SPOTqc-report_"
+DATA_PREFIX = "SPOTqc-data_"
 
 
 # ---------------------------------------------------------------------------
@@ -119,13 +123,105 @@ SPATIAL_CATEGORY_COLORS = [
 # ---------------------------------------------------------------------------
 # QC Thresholds
 # ---------------------------------------------------------------------------
-QC_CELL_THRESHOLD = 20
-QC_FOV_THRESHOLD = 42
-FOV_MEDIAN_RNA_CENTER = 56
-FOV_MEDIAN_RNA_DISPLAY_MIN = FOV_MEDIAN_RNA_CENTER / 2
-FOV_MEDIAN_RNA_DISPLAY_MAX = FOV_MEDIAN_RNA_CENTER * 3
+# All QC checks rely only on columns present in every AtoMx metadata flat file
+# (nCount_RNA, nFeature_RNA, nCount_negprobes, nCount_falsecode,
+# unassignedTranscripts, Area.um2, fov, slide_ID). Any check whose columns are
+# missing is skipped and reported as such.
 
-QC_STATUS_COLORS = {"passed": "#22c55e", "flagged": "#ef4444", "total": "#6b7280"}
+
+@dataclass(frozen=True)
+class QCThresholds:
+    """QC thresholds for one panel class.
+
+    Cell-level checks mirror the AtoMx RNA QC module; a cell failing any of them is flagged.
+    FOV-level "fail" checks flag the FOV; FOV-level "warn" checks are reported but do not flag.
+    """
+
+    preset: str
+    # Cell-level (fail). A threshold of 0 disables that check.
+    cell_min_counts: float = 20  # flag if nCount_RNA < value
+    cell_max_prop_negative: float = 0.1  # flag if nCount_negprobes / (nCount_RNA + nCount_negprobes) > value
+    cell_min_complexity: float = 1.0  # flag if nCount_RNA / nFeature_RNA <= value
+    cell_area_mad_k: float = 5.0  # flag if log10(Area.um2) > slide median + k * MAD
+    # FOV-level (fail)
+    fov_counts_metric: str = "mean"  # per-FOV summary of nCount_RNA per cell: "mean" or "median"
+    fov_min_counts: float = 100  # flag FOV if its per-cell mean/median nCount_RNA < value
+    fov_color_center: float = 100  # FOV map colour midpoint (display range: center/2 .. center*3)
+    # FOV-level (warn)
+    fov_relative_z: float = 2.5  # warn if log10 FOV mean counts/cell < slide mean - z * SD
+    fov_max_unassigned: float = 0.5  # warn if fraction of FOV transcripts outside cells > value
+    fov_falsecode_fold: float = 3.0  # warn if FOV false-code rate > value x slide median FOV rate
+
+
+FOV_COUNTS_METRICS = ("mean", "median")
+
+# 1K: AtoMx RNA QC defaults; reproduces AtoMx flags exactly on AtoMx-processed exports.
+# WTX: FOV rule calibrated in-house on 8 WTX samples. Complexity is disabled because on
+#      a ~19k-gene panel low-count cells routinely have one transcript per gene.
+# 6K: Bruker's recommended 50-count cell floor; other values follow AtoMx defaults.
+QC_PRESETS: dict[str, QCThresholds] = {
+    "1K": QCThresholds(preset="1K"),
+    "6K": QCThresholds(preset="6K", cell_min_counts=50),
+    "WTX": QCThresholds(
+        preset="WTX",
+        cell_min_complexity=0,
+        fov_counts_metric="median",
+        fov_min_counts=42,
+        fov_color_center=56,
+    ),
+    "Unknown": QCThresholds(preset="Unknown"),
+}
+
+QC_PRESET_NOTES = {
+    "1K": "AtoMx RNA QC defaults (verified to reproduce AtoMx flags).",
+    "6K": "Provisional: Bruker's 50-count cell floor and AtoMx FOV default; not yet validated on in-house 6K data.",
+    "WTX": "FOV rule calibrated in-house on 8 WTX samples; complexity check disabled for the ~19k-gene panel.",
+    "Unknown": "Panel not recognised; using 1K defaults.",
+}
+
+# Ordered (preset, substrings) matched case-insensitively against the Panel column.
+PANEL_PATTERNS = (
+    ("WTX", ("whole transcriptome",)),
+    ("6K", ("6k", "discovery")),
+    ("1K", ("universal cell characterization", "1k", "1000", "immuno-oncology", "neuroscience", "inflammation")),
+)
+
+QC_THRESHOLD_LABELS = {
+    "cell_min_counts": "Cell: min transcripts (nCount_RNA)",
+    "cell_max_prop_negative": "Cell: max neg-probe proportion",
+    "cell_min_complexity": "Cell: min complexity (nCount/nFeature), flag if ≤ (0 = off)",
+    "cell_area_mad_k": "Cell: area outlier (log-area MADs above median)",
+    "fov_min_counts": "FOV: min transcripts per cell (mean/median as selected)",
+    "fov_color_center": "FOV map: colour midpoint",
+    "fov_relative_z": "FOV (warn): SDs below slide average (log10 mean counts)",
+    "fov_max_unassigned": "FOV (warn): max unassigned transcript fraction",
+    "fov_falsecode_fold": "FOV (warn): max false-code rate (× slide median)",
+}
+
+# Per-cell flag columns: (column, short label)
+CELL_QC_CHECKS = (
+    ("qc_cell_low_counts", "Low transcript count"),
+    ("qc_cell_high_negprobe", "High neg-probe proportion"),
+    ("qc_cell_low_complexity", "Low complexity"),
+    ("qc_cell_area_outlier", "Area outlier"),
+)
+# Per-FOV flag columns broadcast to cells: (column, short label, severity)
+FOV_QC_CHECKS = (
+    ("qc_fov_low_counts", "Low transcripts/cell", "fail"),
+    ("qc_fov_low_relative", "Low counts vs rest of slide", "warn"),
+    ("qc_fov_high_unassigned", "High unassigned transcripts", "warn"),
+    ("qc_fov_high_falsecode", "High false-code rate", "warn"),
+)
+
+# Run metadata shown in the report header: (label, alias key)
+RUN_INFO_FIELDS = (
+    ("Run / tissue", "run_name"),
+    ("Slide ID", "slide"),
+    ("Panel", "panel"),
+    ("Assay", "assay_type"),
+    ("Assay version", "version"),
+    ("Segmentation", "segmentation"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +254,15 @@ ALIASES = {
     "ncount_rna": ("nCount_RNA", "ncountrna", "count_rna"),
     "nfeature_rna": ("nFeature_RNA", "nfeaturerna", "feature_rna"),
     "ncount_negprobes": ("nCount_negprobes", "ncountnegprobes", "count_negprobes"),
+    "ncount_falsecode": ("nCount_falsecode", "ncountfalsecode", "count_falsecode"),
+    "unassigned": ("unassignedTranscripts", "unassigned_transcripts"),
     "area": ("Area.um2", "area_um2", "areaum2", "area"),
+    "slide": ("slide_ID", "slideid", "slide"),
+    "run_name": ("Run_Tissue_name", "runtissuename", "run_name"),
+    "panel": ("Panel",),
+    "assay_type": ("assay_type", "assaytype"),
+    "version": ("version",),
+    "segmentation": ("cellSegmentationSetName", "cellsegmentationsetname"),
 }
 
 
@@ -228,7 +332,7 @@ def is_supported_color_column(series: pd.Series) -> bool:
     return (
         pd.api.types.is_numeric_dtype(series)
         or pd.api.types.is_bool_dtype(series)
-        or pd.api.types.is_categorical_dtype(series)
+        or isinstance(series.dtype, pd.CategoricalDtype)
         or pd.api.types.is_object_dtype(series)
         or pd.api.types.is_string_dtype(series)
     )
@@ -332,6 +436,9 @@ class DataState(param.Parameterized):
     data_revision = param.Integer(default=0)
     status_message = param.String(default="")
     status_level = param.ObjectSelector(default="info", objects=["info", "success", "warning", "danger"])
+    qc_thresholds = param.Parameter(default=QC_PRESETS["Unknown"])
+    detected_panel = param.String(default="Unknown")
+    qc_notes = param.List(default=[])
 
 
 state = DataState()
@@ -378,28 +485,220 @@ def read_csv_from_source(source: bytes | bytearray | str | os.PathLike | io.IOBa
     return pd.read_csv(source)
 
 
-def add_median_rna_spot_to_df(df: pd.DataFrame | None) -> pd.DataFrame:
-    if df is None or df.empty:
-        return empty_df() if df is None else df
-    fov_col, ncount_col = col(df, "fov"), col(df, "ncount_rna")
-    if fov_col is None or ncount_col is None:
-        return df
-    out = df.copy()
-    out["median_RNA_SPOT"] = safe_numeric(out[ncount_col]).groupby(out[fov_col]).transform("median")
+# =============================================================================
+# QC ENGINE
+# =============================================================================
+
+
+def first_value(df: pd.DataFrame | None, key: str) -> str | None:
+    """Return the first non-empty value of an aliased column as a stripped string."""
+    c = col(df, key)
+    if c is None:
+        return None
+    vals = df[c].dropna().astype(str).str.strip()
+    vals = vals[vals != ""]
+    return vals.iloc[0] if not vals.empty else None
+
+
+def detect_panel(df: pd.DataFrame | None) -> str:
+    """Classify the panel from the AtoMx `Panel` column into a QC preset name."""
+    panel = (first_value(df, "panel") or "").lower()
+    for preset, patterns in PANEL_PATTERNS:
+        if any(p in panel for p in patterns):
+            return preset
+    return "Unknown"
+
+
+def n_slides(df: pd.DataFrame | None) -> int:
+    slide_col = col(df, "slide")
+    return int(df[slide_col].nunique(dropna=True)) if slide_col else 1
+
+
+def fov_group_cols(df: pd.DataFrame | None) -> list[str]:
+    """Columns identifying a unique FOV. FOV numbers restart per slide, so include the slide when there is more than one."""
+    fov_col = col(df, "fov")
+    if fov_col is None:
+        return []
+    slide_col = col(df, "slide")
+    return [slide_col, fov_col] if slide_col and n_slides(df) > 1 else [fov_col]
+
+
+def _fov_index(df: pd.DataFrame, keys: list[str]) -> pd.Index:
+    return pd.MultiIndex.from_frame(df[keys]) if len(keys) > 1 else pd.Index(df[keys[0]])
+
+
+def compute_fov_metrics(df: pd.DataFrame | None) -> pd.DataFrame:
+    """Per-FOV QC metrics, indexed by the FOV key column(s). Only base AtoMx columns are used."""
+    keys = fov_group_cols(df)
+    ncount_col = col(df, "ncount_rna")
+    if not keys or ncount_col is None:
+        return empty_df()
+
+    work = pd.DataFrame({k: df[k] for k in keys})
+    work["rna"] = safe_numeric(df[ncount_col])
+    optional = {
+        "features": col(df, "nfeature_rna"),
+        "neg": col(df, "ncount_negprobes"),
+        "fc": col(df, "ncount_falsecode"),
+        "unassigned": col(df, "unassigned"),
+        "area": col(df, "area"),
+        "x": SPATIAL_X_COL if SPATIAL_X_COL in df.columns else None,
+        "y": SPATIAL_Y_COL if SPATIAL_Y_COL in df.columns else None,
+    }
+    for name, c in optional.items():
+        if c is not None:
+            work[name] = safe_numeric(df[c])
+
+    g = work.groupby(keys, dropna=False, sort=True)
+    out = pd.DataFrame({"n_cells": g.size(), "mean_counts": g["rna"].mean(), "median_counts": g["rna"].median()})
+    if "features" in work:
+        out["median_features"] = g["features"].median()
+    if "area" in work:
+        out["median_area"] = g["area"].median()
+    rna_sum = g["rna"].sum()
+    if "neg" in work:
+        neg_sum = g["neg"].sum()
+        out["negprobe_prop"] = (neg_sum / (rna_sum + neg_sum)).replace([np.inf, -np.inf], np.nan)
+    if "fc" in work:
+        out["falsecode_rate"] = (g["fc"].sum() / rna_sum).replace([np.inf, -np.inf], np.nan)
+    if "unassigned" in work:
+        # AtoMx stores this as a per-FOV constant on every cell.
+        out["unassigned_frac"] = g["unassigned"].first()
+    if "x" in work and "y" in work:
+        out["x"] = g["x"].mean()
+        out["y"] = g["y"].mean()
     return out
 
 
-def add_qc_flags_to_df(df: pd.DataFrame | None) -> pd.DataFrame:
+def check_enabled(value: float | None) -> bool:
+    """A threshold of 0 (or None) disables the corresponding check."""
+    return value is not None and value > 0
+
+
+def apply_qc(df: pd.DataFrame | None, thr: QCThresholds) -> tuple[pd.DataFrame, list[str]]:
+    """Add per-cell and per-FOV QC flag columns. Returns (dataframe, notes about skipped checks)."""
     if df is None or df.empty:
-        return empty_df() if df is None else df
-    out = add_median_rna_spot_to_df(df).copy()
+        return (empty_df() if df is None else df), []
+
+    out = df.drop(columns=[c for c in df.columns if c.startswith("qc_")])
+    notes: list[str] = []
+    zeros = np.zeros(len(out), dtype=np.int8)
+
     ncount_col = col(out, "ncount_rna")
-    out["qc_flagged_cell"] = (safe_numeric(out[ncount_col]) < QC_CELL_THRESHOLD).astype(int) if ncount_col else 0
-    out["qc_flagged_fov"] = (
-        (safe_numeric(out["median_RNA_SPOT"]) < QC_FOV_THRESHOLD).astype(int)
-        if "median_RNA_SPOT" in out.columns
-        else 0
-    )
+    nfeat_col = col(out, "nfeature_rna")
+    neg_col = col(out, "ncount_negprobes")
+    area_col = col(out, "area")
+    rna = safe_numeric(out[ncount_col]) if ncount_col else None
+
+    # --- Cell-level checks ---
+    if rna is not None:
+        out["qc_cell_low_counts"] = (rna < thr.cell_min_counts).astype(np.int8)
+    else:
+        out["qc_cell_low_counts"] = zeros
+        notes.append("Cell transcript-count check skipped: no `nCount_RNA` column.")
+
+    if not check_enabled(thr.cell_max_prop_negative):
+        out["qc_cell_high_negprobe"] = zeros
+    elif rna is not None and neg_col:
+        neg = safe_numeric(out[neg_col])
+        prop_neg = neg / (rna + neg)
+        out["qc_cell_high_negprobe"] = (prop_neg > thr.cell_max_prop_negative).astype(np.int8)
+    else:
+        out["qc_cell_high_negprobe"] = zeros
+        notes.append("Neg-probe check skipped: no `nCount_negprobes` column.")
+
+    if not check_enabled(thr.cell_min_complexity):
+        out["qc_cell_low_complexity"] = zeros
+    elif rna is not None and nfeat_col:
+        complexity = rna / safe_numeric(out[nfeat_col])
+        out["qc_cell_low_complexity"] = (complexity <= thr.cell_min_complexity).astype(np.int8)
+    else:
+        out["qc_cell_low_complexity"] = zeros
+        notes.append("Complexity check skipped: no `nFeature_RNA` column.")
+
+    if not check_enabled(thr.cell_area_mad_k):
+        out["qc_cell_area_outlier"] = zeros
+    elif area_col:
+        log_area = np.log10(safe_numeric(out[area_col]).where(lambda s: s > 0))
+        med = log_area.median()
+        mad = 1.4826 * (log_area - med).abs().median()
+        out["qc_cell_area_outlier"] = (log_area > med + thr.cell_area_mad_k * mad).astype(np.int8)
+    else:
+        out["qc_cell_area_outlier"] = zeros
+        notes.append("Area outlier check skipped: no `Area.um2` column.")
+
+    out["qc_flagged_cell"] = out[[c for c, _ in CELL_QC_CHECKS]].max(axis=1).astype(np.int8)
+
+    # --- FOV-level checks ---
+    keys = fov_group_cols(out)
+    metrics = compute_fov_metrics(out)
+    if metrics.empty:
+        for c, _, _ in FOV_QC_CHECKS:
+            out[c] = zeros
+        out["qc_flagged_fov"] = zeros
+        notes.append("FOV checks skipped: no `fov` or `nCount_RNA` column.")
+        return out, notes
+
+    fov_flags = pd.DataFrame(index=metrics.index)
+    metric_col = f"{thr.fov_counts_metric}_counts"
+    fov_flags["qc_fov_low_counts"] = metrics[metric_col] < thr.fov_min_counts
+
+    # Relative check: FOV mean counts/cell (log10) far below the rest of its own slide.
+    if check_enabled(thr.fov_relative_z) and len(metrics) >= 3:
+        log_mean = np.log10(metrics["mean_counts"].where(lambda s: s > 0))
+        grouped = log_mean.groupby(level=0) if len(keys) > 1 else None
+        mu = grouped.transform("mean") if grouped is not None else log_mean.mean()
+        sd = grouped.transform("std") if grouped is not None else log_mean.std()
+        fov_flags["qc_fov_low_relative"] = (log_mean - mu) < -thr.fov_relative_z * sd
+    else:
+        fov_flags["qc_fov_low_relative"] = False
+
+    if not check_enabled(thr.fov_max_unassigned):
+        fov_flags["qc_fov_high_unassigned"] = False
+    elif "unassigned_frac" in metrics:
+        fov_flags["qc_fov_high_unassigned"] = metrics["unassigned_frac"] > thr.fov_max_unassigned
+    else:
+        fov_flags["qc_fov_high_unassigned"] = False
+        notes.append("Unassigned-transcript check skipped: no `unassignedTranscripts` column.")
+    if not check_enabled(thr.fov_falsecode_fold):
+        fov_flags["qc_fov_high_falsecode"] = False
+    elif "falsecode_rate" in metrics:
+        fc = metrics["falsecode_rate"]
+        if len(keys) > 1:  # compare to the median of each FOV's own slide
+            slide_median = fc.groupby(level=0).transform("median")
+        else:
+            slide_median = fc.median()
+        fov_flags["qc_fov_high_falsecode"] = fc > thr.fov_falsecode_fold * slide_median
+    else:
+        fov_flags["qc_fov_high_falsecode"] = False
+        notes.append("False-code check skipped: no `nCount_falsecode` column.")
+
+    idx = _fov_index(out, keys)
+    for c, _, _ in FOV_QC_CHECKS:
+        out[c] = fov_flags[c].reindex(idx).fillna(False).to_numpy().astype(np.int8)
+    fail_cols = [c for c, _, sev in FOV_QC_CHECKS if sev == "fail"]
+    out["qc_flagged_fov"] = out[fail_cols].max(axis=1).astype(np.int8)
+    return out, notes
+
+
+def prepare_dataset(df: pd.DataFrame, thr: QCThresholds | None = None) -> pd.DataFrame:
+    """Detect the panel, choose thresholds (preset unless given) and apply QC. Updates QC state."""
+    detected = detect_panel(df)
+    thr = thr or QC_PRESETS[detected]
+    out, notes = apply_qc(df, thr)
+    slides = n_slides(df)
+    if slides > 1:
+        notes.insert(
+            0,
+            f"This file contains {slides} slides. SPOT expects one slide per file: FOVs are separated by slide for QC, "
+            "but spatial plots and the FOV filter will overlay slides.",
+        )
+    if detected == "Unknown":
+        notes.append("Panel not recognised; 1K QC defaults were used.")
+    state.detected_panel = detected
+    state.qc_thresholds = thr
+    state.qc_notes = notes
+    sync_qc_widgets(thr)
     return out
 
 
@@ -409,7 +708,7 @@ def load_default_data() -> tuple[pd.DataFrame, str]:
         set_status(f"No CSV files found in `{DATA_DIR}`. Select a dataset from the sidebar to begin.", "warning")
         return empty_df(), "No dataset loaded"
     try:
-        df = add_qc_flags_to_df(read_csv_from_source(path))
+        df = prepare_dataset(read_csv_from_source(path))
         set_status(f"Loaded default dataset: `{path.name}`", "success")
         return df, path.name
     except Exception as exc:
@@ -494,6 +793,67 @@ kmeans_max_iter_slider = pn.widgets.IntSlider(
 )
 
 
+# --- QC Thresholds ---
+qc_preset_select = pn.widgets.Select(name="QC preset (panel)", options=list(QC_PRESETS), value="Unknown")
+def _make_qc_widget(field: str, label: str):
+    default = getattr(QC_PRESETS["Unknown"], field)
+    if field == "fov_counts_metric":
+        return pn.widgets.Select(name="FOV: per-cell summary for FOV rule", options=list(FOV_COUNTS_METRICS), value=default)
+    return pn.widgets.FloatInput(name=label, value=float(default), start=0)
+
+
+# Ordered as shown in the sidebar; the metric selector sits just before the FOV threshold.
+_QC_WIDGET_FIELDS = {**{k: v for k, v in QC_THRESHOLD_LABELS.items() if k.startswith("cell_")},
+                     "fov_counts_metric": "", **{k: v for k, v in QC_THRESHOLD_LABELS.items() if k.startswith("fov_")}}
+qc_threshold_inputs: dict[str, pn.widgets.Widget] = {f: _make_qc_widget(f, label) for f, label in _QC_WIDGET_FIELDS.items()}
+apply_qc_button = pn.widgets.Button(name="Apply QC thresholds", button_type="primary", icon="checks")
+
+
+def _set_qc_widgets(thr: QCThresholds) -> None:
+    for field, widget in qc_threshold_inputs.items():
+        value = getattr(thr, field)
+        widget.value = value if isinstance(value, str) else float(value)
+
+
+def sync_qc_widgets(thr: QCThresholds) -> None:
+    """Show the given thresholds in the sidebar widgets."""
+    qc_preset_select.value = thr.preset
+    _set_qc_widgets(thr)
+
+
+def on_qc_preset_changed(event) -> None:
+    """Choosing a preset loads its values into the inputs (applied on button click)."""
+    preset = QC_PRESETS.get(event.new)
+    if preset is not None:
+        _set_qc_widgets(preset)
+
+
+def thresholds_from_widgets() -> QCThresholds:
+    base = QC_PRESETS.get(qc_preset_select.value, QC_PRESETS["Unknown"])
+    values = {}
+    for field, widget in qc_threshold_inputs.items():
+        if widget.value is None:
+            continue
+        values[field] = widget.value if field == "fov_counts_metric" else float(widget.value)
+    return replace(base, **values)
+
+
+def apply_qc_thresholds(event=None) -> None:
+    if state.data is None or state.data.empty:
+        set_status("No data loaded.", "warning")
+        return
+    try:
+        set_data(prepare_dataset(state.data, thresholds_from_widgets()), state.filename)
+        set_status("QC thresholds applied.", "success")
+    except Exception as exc:
+        LOGGER.exception("Error applying QC thresholds")
+        set_status(f"Error applying QC thresholds: {exc}", "danger")
+
+
+qc_preset_select.param.watch(on_qc_preset_changed, "value")
+apply_qc_button.on_click(apply_qc_thresholds)
+
+
 def get_uploaded_csv() -> tuple[str | None, str | bytes | None]:
     uploads = file_dropper.value or {}
     if len(uploads) != 1:
@@ -521,7 +881,7 @@ def load_selected_dataset(event=None) -> None:
         set_status("Please upload exactly one CSV file first.", "warning")
         return
     try:
-        set_data(add_qc_flags_to_df(read_csv_from_source(content)), filename)
+        set_data(prepare_dataset(read_csv_from_source(content)), filename)
         set_status(f"Loaded `{filename}` successfully.", "success")
     except Exception as exc:
         LOGGER.exception("Error loading uploaded CSV")
@@ -594,54 +954,51 @@ apply_clustering_button.on_click(apply_clustering_to_state)
 
 
 def compute_fov_summary(df: pd.DataFrame | None) -> pd.DataFrame:
-    if df is None or df.empty:
+    """FOV-level QC table: metrics, flagged-cell counts and QC status per FOV."""
+    metrics = compute_fov_metrics(df)
+    if metrics.empty:
         return empty_df()
 
+    keys = fov_group_cols(df)
+    table = pd.DataFrame(index=metrics.index)
+    table["nCell"] = metrics["n_cells"]
+    table["Mean nCount_RNA"] = metrics["mean_counts"].round(1)
+    table["Median nCount_RNA"] = metrics["median_counts"]
+    for src, name, digits in (
+        ("median_features", "Median nFeature_RNA", 1),
+        ("median_area", "Median Area.um2", 1),
+        ("negprobe_prop", "NegProbe proportion", 5),
+        ("falsecode_rate", "FalseCode rate", 5),
+        ("unassigned_frac", "Unassigned fraction", 3),
+    ):
+        if src in metrics:
+            table[name] = metrics[src].round(digits)
+
+    if "qc_flagged_cell" in df.columns:
+        flagged = safe_numeric(df["qc_flagged_cell"]).groupby([df[k] for k in keys], dropna=False).sum()
+        table["Flagged cells"] = flagged.reindex(table.index).fillna(0).astype(int)
+
+    fov_checks = [c for c, _, _ in FOV_QC_CHECKS if c in df.columns]
+    if fov_checks:
+        flags = df[keys + fov_checks].groupby(keys, dropna=False).max().reindex(table.index).fillna(0)
+        labels = {c: (label, sev) for c, label, sev in FOV_QC_CHECKS}
+
+        def status(row) -> tuple[str, str]:
+            failed = [labels[c][0] for c in fov_checks if row[c] and labels[c][1] == "fail"]
+            warned = [labels[c][0] for c in fov_checks if row[c] and labels[c][1] == "warn"]
+            level = "Fail" if failed else "Warn" if warned else "Pass"
+            return level, "; ".join(failed + warned)
+
+        statuses = flags.apply(status, axis=1, result_type="expand")
+        table["QC status"] = statuses[0]
+        table["QC reasons"] = statuses[1]
+
+    table = table.reset_index()
     fov_col = col(df, "fov")
-    cell_id_col = col(df, "cell_id")
-    ncount_col = col(df, "ncount_rna")
-    nfeature_col = col(df, "nfeature_rna")
-    neg_col = col(df, "ncount_negprobes")
-    area_col = col(df, "area")
-
-    if not all([fov_col, cell_id_col, ncount_col, nfeature_col]):
-        return empty_df()
-
-    cols = [fov_col, cell_id_col, ncount_col, nfeature_col]
-    rename = {fov_col: "fov", cell_id_col: "cell_id", ncount_col: "nCount_RNA", nfeature_col: "nFeature_RNA"}
-    if area_col:
-        cols.append(area_col)
-        rename[area_col] = "Area.um2"
-    if neg_col:
-        cols.append(neg_col)
-        rename[neg_col] = "nCount_negprobes"
-    for qc in ("qc_flagged_fov", "qc_flagged_cell"):
-        if qc in df.columns:
-            cols.append(qc)
-
-    work = df.loc[:, list(dict.fromkeys(cols))].rename(columns=rename).copy()
-    work["nCount_RNA"] = safe_numeric(work["nCount_RNA"])
-    work["nFeature_RNA"] = safe_numeric(work["nFeature_RNA"])
-
-    agg = {
-        "nCell": ("cell_id", "count"),
-        "Median nCount_RNA": ("nCount_RNA", "median"),
-        "Median nFeature_RNA": ("nFeature_RNA", "median"),
-    }
-
-    if "Area.um2" in work:
-        work["Area.um2"] = safe_numeric(work["Area.um2"])
-        agg["Median Area.um2"] = ("Area.um2", "median")
-    if "nCount_negprobes" in work:
-        work["nCount_negprobes"] = safe_numeric(work["nCount_negprobes"])
-        work["negprobes_ratio"] = (work["nCount_negprobes"] / work["nCount_RNA"]).replace([np.inf, -np.inf], np.nan)
-        agg["Mean NegProbes/RNA"] = ("negprobes_ratio", "mean")
-    if "qc_flagged_fov" in work:
-        agg["qc_flagged_fov"] = ("qc_flagged_fov", "max")
-    if "qc_flagged_cell" in work:
-        agg["Total qc_flagged_cell"] = ("qc_flagged_cell", "sum")
-
-    return work.groupby("fov", dropna=False).agg(**agg).reset_index().sort_values("fov")
+    rename = {fov_col: "fov"}
+    if len(keys) > 1:
+        rename[keys[0]] = "slide_ID"
+    return table.rename(columns=rename)
 
 
 # =============================================================================
@@ -710,20 +1067,21 @@ def cached_cell_stats(data_revision: int, fov: str) -> dict[str, float | int | N
     if df is None or df.empty:
         return {}
 
-    def stat(column: str, fn: Callable[[pd.Series], float], default=None):
-        if column not in df.columns:
+    def stat(key: str, fn: Callable[[pd.Series], float], default=None):
+        column = col(df, key)
+        if column is None:
             return default
         s = safe_numeric(df[column]).dropna()
         return fn(s) if not s.empty else default
 
     return {
         "cell_count": len(df),
-        "avg_rna": stat("nCount_RNA", pd.Series.mean),
-        "median_rna": stat("nCount_RNA", pd.Series.median),
-        "min_rna": stat("nCount_RNA", pd.Series.min),
-        "max_rna": stat("nCount_RNA", pd.Series.max),
-        "med_features": stat("nFeature_RNA", pd.Series.median),
-        "avg_area": stat("Area.um2", pd.Series.mean),
+        "avg_rna": stat("ncount_rna", pd.Series.mean),
+        "median_rna": stat("ncount_rna", pd.Series.median),
+        "min_rna": stat("ncount_rna", pd.Series.min),
+        "max_rna": stat("ncount_rna", pd.Series.max),
+        "med_features": stat("nfeature_rna", pd.Series.median),
+        "avg_area": stat("area", pd.Series.mean),
     }
 
 
@@ -735,7 +1093,11 @@ def compute_pca_clustering(
     max_iter: int = KMEANS_MAX_ITER_DEFAULT,
 ) -> pd.DataFrame:
     """Compute PCA and fast MiniBatchKMeans clustering on complete-case marker data.
-    
+
+    Uses the per-cell mean intensity of the morphology/IF channels (Mean.* columns,
+    whose names vary by export), log1p-transformed and standardised. Clusters
+    reflect morphology-marker intensity, not transcriptomic cell types.
+
     Args:
         df: Input DataFrame with marker columns.
         n_clusters: Number of clusters for MiniBatchKMeans.
@@ -748,7 +1110,8 @@ def compute_pca_clustering(
     if df is None or df.empty:
         return empty_df()
 
-    marker_cols = get_marker_columns(df, include_max=True)
+    # Mean.* only: Max.* is highly correlated with Mean.* and would double-weight each channel.
+    marker_cols = get_marker_columns(df, include_max=False)
     if not marker_cols or len(marker_cols) < 2:
         return df
 
@@ -768,8 +1131,10 @@ def compute_pca_clustering(
             "info",
         )
 
+        # Fluorescence intensities are strongly right-skewed; log1p before scaling.
+        X_log = np.log1p(np.clip(X_raw, 0, None))
         scaler = StandardScaler(copy=False)
-        X_scaled = scaler.fit_transform(X_raw).astype(np.float32, copy=False)
+        X_scaled = scaler.fit_transform(X_log).astype(np.float32, copy=False)
 
         set_status("Computing PCA...", "info")
 
@@ -796,14 +1161,10 @@ def compute_pca_clustering(
 
         result["cluster"] = np.nan
 
-        # Optional temporary compatibility with your existing plotting code.
-        result["hdbscan_cluster"] = np.nan
-
         for i in range(5):
             result[f"PC{i + 1}"] = np.nan
 
         result.loc[marker_indices, "cluster"] = cluster_labels
-        result.loc[marker_indices, "hdbscan_cluster"] = cluster_labels
 
         for i in range(n_components):
             result.loc[marker_indices, f"PC{i + 1}"] = pc_scores[:, i]
@@ -1034,7 +1395,7 @@ def metrics_jointplot_raw(df: pd.DataFrame | None, x: str, y: str, hue: str):
 
 @lru_cache(maxsize=16)
 def sample_matplotlib_palette(name: str = "RdYlGn", n: int = 256) -> tuple[str, ...]:
-    cmap = cm.get_cmap(name, n)
+    cmap = colormaps[name].resampled(n)
     return tuple(mcolors.to_hex(cmap(i)) for i in range(cmap.N))
 
 
@@ -1050,6 +1411,10 @@ def normalize_values_with_center(values: pd.Series, *, vmin: float, vcenter: flo
     out.loc[lower] = 0.5 * (s.loc[lower] - vmin) / (vcenter - vmin) if vcenter > vmin else 0.5
     out.loc[upper] = 0.5 + 0.5 * (s.loc[upper] - vcenter) / (vmax - vcenter) if vmax > vcenter else 0.5
     return out.clip(0, 1)
+
+
+def fov_colorbar_title(metric: str) -> str:
+    return f"{metric.capitalize()} transcripts/cell (FOV)"
 
 
 def update_fov_scatter_colorbar_labels(plot, element):
@@ -1080,69 +1445,63 @@ def update_fov_scatter_colorbar_labels(plot, element):
     for cb in colorbars:
         cb.ticker = FixedTicker(ticks=ticks)
         cb.formatter = CustomJSTickFormatter(code=code)
-        cb.title = "Median RNA/FOV"
+        cb.title = fov_colorbar_title(state.qc_thresholds.fov_counts_metric)
 
 
 def build_fov_scatter_plot(df: pd.DataFrame | None, extra_hooks: list | None = None):
+    """FOV map coloured by mean/median transcripts per cell (as used by the FOV QC rule); size = neg-probe proportion."""
     if df is None or df.empty:
         return None
-    fov_col, ncount_col, neg_col = col(df, "fov"), col(df, "ncount_rna"), col(df, "ncount_negprobes")
-    if not (fov_col and ncount_col and has_cols(df, SPATIAL_X_COL, SPATIAL_Y_COL)):
+    metrics = compute_fov_metrics(df)
+    if metrics.empty or "x" not in metrics:
         return None
 
-    cols = [fov_col, SPATIAL_X_COL, SPATIAL_Y_COL, ncount_col] + ([neg_col] if neg_col else [])
-    work = df.loc[:, list(dict.fromkeys(cols))].copy()
-    for c in (SPATIAL_X_COL, SPATIAL_Y_COL, ncount_col):
-        work[c] = safe_numeric(work[c])
-    if neg_col:
-        work[neg_col] = safe_numeric(work[neg_col])
-    work = work.dropna(subset=[fov_col, SPATIAL_X_COL, SPATIAL_Y_COL, ncount_col])
-    if work.empty:
-        return None
-
-    med = work.groupby(fov_col)[ncount_col].median()
-    fov_data = work.groupby(fov_col).agg({SPATIAL_X_COL: "mean", SPATIAL_Y_COL: "mean"}).reset_index()
-    fov_data["median_RNA_SPOT"] = fov_data[fov_col].map(med)
-    fov_data = fov_data.rename(columns={fov_col: "fov", SPATIAL_X_COL: "spatial_fov_x", SPATIAL_Y_COL: "spatial_fov_y"})
-
-    if neg_col:
-        ratio = (work.groupby(fov_col)[neg_col].mean() / work.groupby(fov_col)[ncount_col].mean()).replace([np.inf, -np.inf], np.nan)
-        fov_data["ratio_negprobes"] = fov_data["fov"].map(ratio).fillna(0.05)
-    else:
-        fov_data["ratio_negprobes"] = 0.05
-
-    fov_data = fov_data.dropna(subset=["spatial_fov_x", "spatial_fov_y", "median_RNA_SPOT"])
+    fov_data = metrics.reset_index()
+    fov_col = col(df, "fov")
+    fov_data = fov_data.rename(columns={fov_col: "fov", "x": "spatial_fov_x", "y": "spatial_fov_y"})
+    thr = state.qc_thresholds
+    metric_col = f"{thr.fov_counts_metric}_counts"
+    fov_data = fov_data.dropna(subset=["spatial_fov_x", "spatial_fov_y", metric_col])
     if fov_data.empty:
         return None
 
-    rmin, rmax = fov_data["ratio_negprobes"].min(), fov_data["ratio_negprobes"].max()
+    if "negprobe_prop" in fov_data:
+        fov_data["negprobe_prop"] = fov_data["negprobe_prop"].fillna(0)
+    else:
+        fov_data["negprobe_prop"] = 0.0
+    for optional in ("unassigned_frac", "falsecode_rate"):
+        if optional not in fov_data:
+            fov_data[optional] = np.nan
+
+    center = float(thr.fov_color_center) if thr.fov_color_center > 0 else float(fov_data[metric_col].median())
+    vmin, vmax = center / 2, center * 3
+    rmin, rmax = fov_data["negprobe_prop"].min(), fov_data["negprobe_prop"].max()
     rrng = rmax - rmin if rmax > rmin else 1.0
-    fov_data["bubble_size"] = 10 + 10 * (fov_data["ratio_negprobes"] - rmin) / rrng
-    fov_data["color_vmin"] = FOV_MEDIAN_RNA_DISPLAY_MIN
-    fov_data["color_vmax"] = FOV_MEDIAN_RNA_DISPLAY_MAX
-    fov_data["color_vcenter"] = FOV_MEDIAN_RNA_CENTER
-    fov_data["median_rna_display"] = fov_data["median_RNA_SPOT"].clip(FOV_MEDIAN_RNA_DISPLAY_MIN, FOV_MEDIAN_RNA_DISPLAY_MAX)
-    fov_data["median_rna_twoslope"] = normalize_values_with_center(
-        fov_data["median_rna_display"],
-        vmin=FOV_MEDIAN_RNA_DISPLAY_MIN,
-        vcenter=FOV_MEDIAN_RNA_CENTER,
-        vmax=FOV_MEDIAN_RNA_DISPLAY_MAX,
+    fov_data["bubble_size"] = 10 + 10 * (fov_data["negprobe_prop"] - rmin) / rrng
+    fov_data["color_vmin"] = vmin
+    fov_data["color_vmax"] = vmax
+    fov_data["color_vcenter"] = center
+    fov_data["counts_twoslope"] = normalize_values_with_center(
+        fov_data[metric_col].clip(vmin, vmax), vmin=vmin, vcenter=center, vmax=vmax
     )
 
     points = hv.Points(
         fov_data,
         kdims=["spatial_fov_x", "spatial_fov_y"],
-        vdims=["fov", "median_RNA_SPOT", "median_rna_display", "median_rna_twoslope", "ratio_negprobes", "bubble_size", "color_vmin", "color_vmax", "color_vcenter"],
+        vdims=[
+            "fov", "n_cells", "mean_counts", "median_counts", "negprobe_prop", "unassigned_frac", "falsecode_rate",
+            "counts_twoslope", "bubble_size", "color_vmin", "color_vmax", "color_vcenter",
+        ],
     )
     hooks = [apply_square_aspect_hook, update_fov_scatter_colorbar_labels, *(extra_hooks or [])]
     return points.opts(
-        color="median_rna_twoslope",
+        color="counts_twoslope",
         marker="square",
         size=dim("bubble_size"),
         cmap=list(sample_matplotlib_palette("RdYlGn", 256)),
         clim=(0, 1),
         colorbar=True,
-        colorbar_opts={"title": "Median RNA/FOV"},
+        colorbar_opts={"title": fov_colorbar_title(thr.fov_counts_metric)},
         alpha=1.0,
         line_color=None,
         xlabel="Mean FOV X Position (pixels)",
@@ -1290,7 +1649,7 @@ def plot_pca_loadings_heatmap_raw(df: pd.DataFrame | None):
         if pca_model is None:
             return None
 
-        marker_cols = get_marker_columns(df, include_max=True)
+        marker_cols = get_marker_columns(df)
         if not marker_cols:
             return None
 
@@ -1349,7 +1708,7 @@ def apply_square_frame_hook(plot, element):
 
 def plot_pca_scatter_raw(df: pd.DataFrame | None):
     """Build raw PC1 vs PC2 scatter plot, coloured by cluster."""
-    cluster_col = "cluster" if df is not None and "cluster" in df.columns else "hdbscan_cluster"
+    cluster_col = "cluster"
 
     if (
         df is None
@@ -1393,7 +1752,7 @@ def build_spatial_plot_by_cluster(df: pd.DataFrame | None) -> object:
     if df is None or df.empty:
         return panel_message("No cluster data available. Click Apply Clustering first.")
 
-    cluster_col = "cluster" if "cluster" in df.columns else "hdbscan_cluster"
+    cluster_col = "cluster"
 
     if cluster_col not in df.columns:
         return panel_message("No cluster data available. Click Apply Clustering first.")
@@ -1416,15 +1775,27 @@ def build_spatial_plot_by_cluster(df: pd.DataFrame | None) -> object:
         sample=False,
     )
 
+def fov_level_flags(df: pd.DataFrame | None) -> pd.DataFrame:
+    """One row per FOV with the FOV-level QC flag columns."""
+    keys = fov_group_cols(df)
+    cols = [c for c, _, _ in FOV_QC_CHECKS if c in df.columns] + (["qc_flagged_fov"] if "qc_flagged_fov" in df.columns else [])
+    if not keys or not cols:
+        return empty_df()
+    return df[keys + cols].groupby(keys, dropna=False).max().fillna(0)
+
+
 def compute_fov_cell_qc_flags(df: pd.DataFrame | None) -> dict[str, int]:
-    result = {"flagged_fovs": 0, "total_fovs": 0, "flagged_cells": 0, "total_cells": 0}
+    result = {"flagged_fovs": 0, "warned_fovs": 0, "total_fovs": 0, "flagged_cells": 0, "total_cells": 0}
     if df is None or df.empty:
         return result
-    fov_col = col(df, "fov")
-    if fov_col and "qc_flagged_fov" in df.columns:
-        flags = safe_numeric(df.groupby(fov_col)["qc_flagged_fov"].max()).fillna(0)
-        result["total_fovs"] = len(flags)
-        result["flagged_fovs"] = int(flags.sum())
+    fov_flags = fov_level_flags(df)
+    if not fov_flags.empty:
+        result["total_fovs"] = len(fov_flags)
+        if "qc_flagged_fov" in fov_flags:
+            result["flagged_fovs"] = int(fov_flags["qc_flagged_fov"].sum())
+        warn_cols = [c for c, _, sev in FOV_QC_CHECKS if sev == "warn" and c in fov_flags]
+        if warn_cols:
+            result["warned_fovs"] = int(fov_flags[warn_cols].max(axis=1).sum())
     if "qc_flagged_cell" in df.columns:
         result["total_cells"] = len(df)
         result["flagged_cells"] = int(safe_numeric(df["qc_flagged_cell"]).fillna(0).sum())
@@ -1438,16 +1809,124 @@ def get_qc_flag_color(ratio: float, flag_type: str) -> str:
 
 def create_qc_flag_status_display(df: pd.DataFrame | None):
     flags = compute_fov_cell_qc_flags(df)
-    fov_ratio = flags["flagged_fovs"] / flags["total_fovs"] if flags["total_fovs"] else 0
+    total_fovs = flags["total_fovs"]
+    fov_ratio = flags["flagged_fovs"] / total_fovs if total_fovs else 0
+    warn_ratio = flags["warned_fovs"] / total_fovs if total_fovs else 0
     cell_ratio = flags["flagged_cells"] / flags["total_cells"] if flags["total_cells"] else 0
     return responsive_flexbox(
-        qc_flag_status_card(flags["flagged_fovs"], "Flagged FOVs", fov_ratio * 100, get_qc_flag_color(fov_ratio, "fov")),
+        qc_flag_status_card(flags["flagged_fovs"], "Failed FOVs", fov_ratio * 100, get_qc_flag_color(fov_ratio, "fov")),
+        qc_flag_status_card(
+            flags["warned_fovs"], "FOVs with warnings", warn_ratio * 100,
+            "#22c55e" if warn_ratio == 0 else "#f59e0b",
+        ),
         qc_flag_status_card(flags["flagged_cells"], "Flagged Cells", cell_ratio * 100, get_qc_flag_color(cell_ratio, "cell")),
     )
 
 
 def create_qc_flag_cards(df: pd.DataFrame | None):
     return create_qc_flag_status_display(df)
+
+
+def format_threshold(value: float) -> str:
+    return f"{value:g}"
+
+
+def format_rule(rule: str, value: float) -> str:
+    return f"{rule} {format_threshold(value)}" if check_enabled(value) else "off"
+
+
+def build_qc_checks_table(df: pd.DataFrame | None, thr: QCThresholds) -> pn.viewable.Viewable:
+    """Table of every QC check: rule, threshold used, and how many cells/FOVs it flagged."""
+    if df is None or df.empty:
+        return panel_message("No data available.")
+    thresholds = {
+        "qc_cell_low_counts": ("nCount_RNA <", thr.cell_min_counts),
+        "qc_cell_high_negprobe": ("neg / (RNA + neg) >", thr.cell_max_prop_negative),
+        "qc_cell_low_complexity": ("nCount / nFeature ≤", thr.cell_min_complexity),
+        "qc_cell_area_outlier": ("log area > median + k·MAD, k =", thr.cell_area_mad_k),
+        "qc_fov_low_counts": (f"{thr.fov_counts_metric} nCount_RNA per cell <", thr.fov_min_counts),
+        "qc_fov_low_relative": ("log10 mean counts/cell < slide mean − z·SD, z =", thr.fov_relative_z),
+        "qc_fov_high_unassigned": ("unassigned transcript fraction >", thr.fov_max_unassigned),
+        "qc_fov_high_falsecode": ("false-code rate > slide median ×", thr.fov_falsecode_fold),
+    }
+    skipped = " ".join(state.qc_notes)
+    rows = []
+    n_cells = len(df)
+    for c, label in CELL_QC_CHECKS:
+        rule, value = thresholds[c]
+        n = int(safe_numeric(df[c]).sum()) if c in df.columns else 0
+        rows.append(("Cell", "Fail", label, format_rule(rule, value), n, n_cells))
+    fov_flags = fov_level_flags(df)
+    n_fovs = len(fov_flags)
+    for c, label, sev in FOV_QC_CHECKS:
+        rule, value = thresholds[c]
+        n = int(fov_flags[c].sum()) if c in fov_flags else 0
+        rows.append(("FOV", sev.capitalize(), label, format_rule(rule, value), n, n_fovs))
+
+    def row_html(level, sev, label, rule, n, total) -> str:
+        pct = f"{100 * n / total:.1f}%" if total else "—"
+        return (
+            f"<tr><td>{level}</td><td>{sev}</td><td>{html.escape(label)}</td>"
+            f"<td><code>{html.escape(rule)}</code></td><td style='text-align:right'>{n:,}</td>"
+            f"<td style='text-align:right'>{pct}</td></tr>"
+        )
+
+    table = (
+        "<table class='spot-qc-table'><thead><tr><th>Level</th><th>Severity</th><th>Check</th><th>Rule</th>"
+        "<th style='text-align:right'>Flagged</th><th style='text-align:right'>%</th></tr></thead><tbody>"
+        + "".join(row_html(*r) for r in rows)
+        + "</tbody></table>"
+    )
+    style = (
+        "<style>.spot-qc-table{border-collapse:collapse;width:100%;font-size:13px}"
+        ".spot-qc-table th,.spot-qc-table td{padding:4px 8px;border-bottom:1px solid #e5e7eb;text-align:left}"
+        ".spot-qc-table th{color:#6b7280;font-weight:600}</style>"
+    )
+    return pn.Column(
+        pn.pane.HTML(style + table, sizing_mode="stretch_width", styles=CARD_STYLES),
+        pn.pane.Markdown(
+            "Cells failing any cell-level check are flagged. FOVs failing a *Fail* check are flagged; "
+            "*Warn* checks are reported only."
+            + (f"\n\n**Note:** {skipped}" if skipped else ""),
+            sizing_mode="stretch_width",
+        ),
+        sizing_mode="stretch_width",
+    )
+
+
+def build_run_info(df: pd.DataFrame | None, filename: str, thr: QCThresholds, detected_panel: str, notes: list[str]):
+    """Header card identifying the run and the QC preset used."""
+    if df is None or df.empty:
+        return panel_message("No dataset loaded.")
+    items = [("File", filename)]
+    for label, key in RUN_INFO_FIELDS:
+        value = first_value(df, key)
+        if key == "slide" and n_slides(df) > 1:
+            value = ", ".join(map(str, sorted(df[col(df, "slide")].dropna().astype(str).str.strip().unique())))
+        items.append((label, value or "—"))
+    fov_col = col(df, "fov")
+    n_fovs = len(compute_fov_metrics(df)) if fov_col else 0
+    items.append(("Cells / FOVs", f"{len(df):,} / {n_fovs:,}"))
+    is_custom = asdict(thr) != asdict(QC_PRESETS.get(thr.preset, thr))
+    preset_desc = f"{thr.preset}{' (custom thresholds)' if is_custom else ''}"
+    if thr.preset != detected_panel:
+        preset_desc += f" — detected panel: {detected_panel}"
+    items.append(("QC preset", f"{preset_desc}. {QC_PRESET_NOTES.get(thr.preset, '')}"))
+    items.append(("Report generated", f"{datetime.now():%Y-%m-%d %H:%M}"))
+
+    rows = "".join(
+        f"<tr><th>{html.escape(k)}</th><td>{html.escape(str(v))}</td></tr>" for k, v in items
+    )
+    style = (
+        "<style>.spot-run-info{border-collapse:collapse;font-size:13px;width:100%}"
+        ".spot-run-info th{color:#6b7280;font-weight:600;text-align:left;padding:3px 12px 3px 0;white-space:nowrap;vertical-align:top}"
+        ".spot-run-info td{padding:3px 0}</style>"
+    )
+    parts = [pn.pane.HTML(style + f"<table class='spot-run-info'>{rows}</table>", sizing_mode="stretch_width", styles=CARD_STYLES)]
+    multi_slide = [n for n in notes if "slides" in n]
+    if multi_slide:
+        parts.append(pn.pane.Alert(multi_slide[0], alert_type="warning", sizing_mode="stretch_width"))
+    return pn.Column(*parts, sizing_mode="stretch_width")
 
 
 def create_indicators(stats: dict[str, float | int | None]):
@@ -1655,8 +2134,15 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
         Dictionary mapping view names to bound components.
     """
     return {
-        "status_pane": pn.bind(create_status_pane, state.param.status_message, 
+        "status_pane": pn.bind(create_status_pane, state.param.status_message,
             state.param.status_level),
+        "run_info": pn.bind(
+            lambda _rev, filename: build_run_info(
+                state.data, filename, state.qc_thresholds, state.detected_panel, state.qc_notes
+            ),
+            state.param.data_revision, state.param.filename,
+        ),
+        "qc_checks": pn.bind(lambda df: build_qc_checks_table(df, state.qc_thresholds), filtered_df),
         "indicators": pn.bind(create_indicators, cell_stats),
         "qc_flag_cards": pn.bind(create_qc_flag_cards, filtered_df),
         "linked_spatial_views": pn.bind(build_linked_spatial_views, filtered_df, 
@@ -1687,9 +2173,13 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
 
 def build_summary_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
+        pn.pane.Markdown("### Run Information"),
+        views["run_info"],
         pn.pane.Markdown("### Key QC Metrics"),
         views["indicators"],
         views["qc_flag_cards"],
+        pn.pane.Markdown("### QC Checks"),
+        views["qc_checks"],
         pn.pane.Markdown("### Spatial Sample Plots"),
         views["linked_spatial_views"],
         sizing_mode="stretch_both",
@@ -1733,10 +2223,14 @@ def build_image_qc_tab(views: Mapping[str, object]) -> pn.Column:
 
 def build_analysis_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
-        pn.pane.Markdown("### Marker-based Analysis: PCA &amp; Clustering"),
-        pn.pane.Markdown(
-        "Dimensionality reduction and fast unsupervised clustering on complete-case IF marker profiles "
-        "(Mean.* and Max.* columns). Cells with missing marker values are excluded from PCA/clustering."
+        pn.pane.Markdown("### Morphology-marker Analysis: PCA &amp; Clustering"),
+        pn.pane.Alert(
+            "**Exploratory only.** Clusters are computed from the per-cell mean intensity of the morphology/IF "
+            "staining channels (`Mean.*` columns), not from gene expression, so they are **not cell types**. "
+            "Intensities are log1p-transformed and standardised before PCA and MiniBatchKMeans; the number of "
+            "clusters is user-chosen. Cells with missing marker values are excluded.",
+            alert_type="warning",
+            sizing_mode="stretch_width",
         ),
         pn.pane.Markdown("#### Principal Component Analysis"),
         responsive_flexbox(
@@ -1778,11 +2272,16 @@ def build_analysis_tab(views: Mapping[str, object]) -> pn.Column:
 
 
 def create_tabs(views: Mapping[str, object], report_mode: bool = False) -> pn.Tabs:
-    return pn.Tabs(
+    tabs = [
         ("Summary", build_summary_tab(views)),
         ("Run Details", build_details_tab(views)),
         ("Image QC", build_image_qc_tab(views)),
-        ("Analysis", build_analysis_tab(views)),
+    ]
+    # Static reports only include the Analysis tab when clustering was actually run.
+    if not report_mode or has_analysis_results(state.data):
+        tabs.append(("Analysis", build_analysis_tab(views)))
+    return pn.Tabs(
+        *tabs,
         dynamic=False,
         styles=CARD_STYLES,
         sizing_mode="stretch_both",
@@ -1843,10 +2342,22 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
         pn.pane.Markdown("### Filters"),
         fov_select,
         color_by_select,
+        pn.Card(
+            pn.pane.Markdown(
+                "The preset is chosen from the `Panel` column on load. Edit values and click **Apply** to recompute flags."
+            ),
+            qc_preset_select,
+            *qc_threshold_inputs.values(),
+            apply_qc_button,
+            title="QC Thresholds",
+            collapsed=True,
+            sizing_mode="stretch_width",
+        ),
         pn.pane.Markdown("### Clustering Parameters"),
-        
+
         pn.pane.Markdown(
             f"""
+            Exploratory clustering of morphology-marker (IF) intensities, not gene expression.
             Defaults are tuned for fast exploratory clustering of PCA-reduced marker profiles:
 
             - `n_clusters={KMEANS_N_CLUSTERS_DEFAULT}` balances phenotypic resolution and interpretability.
@@ -1880,9 +2391,23 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
 # =============================================================================
 
 
-def save_as_html(filename: str | os.PathLike = DEFAULT_REPORT_PATH) -> None:
-    """Save the current dashboard as a static HTML file."""
-    output = Path(filename)
+def output_label() -> str:
+    """File-name-safe label for exports: the run/tissue name, falling back to the input file name."""
+    label = first_value(state.data, "run_name") or Path(str(state.filename)).stem
+    return re.sub(r"[^A-Za-z0-9.-]+", "_", label).strip("_.") or "dataset"
+
+
+def default_report_path() -> Path:
+    return REPORT_DIR / f"{REPORT_PREFIX}{output_label()}.html"
+
+
+def default_data_path() -> Path:
+    return REPORT_DIR / f"{DATA_PREFIX}{output_label()}.csv"
+
+
+def save_as_html(filename: str | os.PathLike | None = None) -> Path:
+    """Save the current dashboard as a static HTML file (default: report/SPOTqc-report_<run name>.html)."""
+    output = Path(filename) if filename is not None else default_report_path()
     output.parent.mkdir(parents=True, exist_ok=True)
     report_template = create_template(report_mode=True)
     try:
@@ -1898,31 +2423,25 @@ def save_as_html(filename: str | os.PathLike = DEFAULT_REPORT_PATH) -> None:
             with suppress(KeyError):
                 report_template._server_destroy(session_context)
     LOGGER.info("Dashboard saved to %s", output)
-
-
-def _safe_stem(filename: str) -> str:
-    stem = Path(str(filename)).stem or "dataset"
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_") or "dataset"
+    return output
 
 
 def save_data_as_csv(filename: str | os.PathLike | None = None) -> Path:
-    """Save the current dataset as a CSV file.
-    
+    """Save the current dataset, including QC flag (and any clustering) columns, as a CSV file.
+
     Args:
-        filename: Optional output path. If None, generates one based on current filename and date.
-    
+        filename: Optional output path. Defaults to report/SPOTqc-data_<run name>.csv.
+
     Returns:
         The Path where the data was saved.
     """
-    if filename is None:
-        filename = Path("report") / f"SPOT-qcData__{_safe_stem(state.filename)}__{datetime.now():%Y%m%d}.csv"
-    output = Path(filename)
+    output = Path(filename) if filename is not None else default_data_path()
     output.parent.mkdir(parents=True, exist_ok=True)
     df = get_source_data()
     if df is not None and not df.empty:
         df.to_csv(output, index=False)
         LOGGER.info("Data saved to %s", output)
-        set_status(f"Data exported to `{output.name}`", "success")
+        set_status(f"Data exported to `{output}`", "success")
     else:
         LOGGER.warning("No data to export")
         set_status("No data to export", "warning")
@@ -1931,8 +2450,8 @@ def save_data_as_csv(filename: str | os.PathLike | None = None) -> Path:
 
 def on_export_html_clicked(event) -> None:
     try:
-        save_as_html()
-        set_status("HTML report exported successfully.", "success")
+        output = save_as_html()
+        set_status(f"HTML report exported to `{output}`", "success")
     except Exception as exc:
         LOGGER.exception("Error exporting HTML")
         set_status(f"Error exporting HTML: {exc}", "danger")
@@ -1958,7 +2477,7 @@ def has_analysis_results(df: pd.DataFrame | None) -> bool:
         and not df.empty
         and "PC1" in df.columns
         and "PC2" in df.columns
-        and ("cluster" in df.columns or "hdbscan_cluster" in df.columns)
+        and "cluster" in df.columns
         and "pca_variance_explained" in df.attrs
     )
 
@@ -2002,9 +2521,28 @@ def run_default_analysis_for_report() -> None:
         )
 
 def main() -> None:
-    """Entry point: run default analysis and save static HTML report."""
-    run_default_analysis_for_report()
-    save_as_html()
+    """Entry point: save a static HTML report (optionally with morphology-marker clustering)."""
+    parser = argparse.ArgumentParser(description="Generate a static SPOT QC report for the first CSV in the input folder.")
+    parser.add_argument(
+        "--with-analysis",
+        action="store_true",
+        help="Run exploratory PCA/clustering on morphology-marker intensities and include the Analysis tab.",
+    )
+    parser.add_argument(
+        "--export-csv",
+        action="store_true",
+        help=f"Also export the data with QC flag columns (and clustering, if run) to "
+        f"{REPORT_DIR}/{DATA_PREFIX}<run name>.csv.",
+    )
+    args = parser.parse_args()
+    if state.data is None or state.data.empty:
+        LOGGER.error(state.status_message or "No data loaded; nothing to export.")
+        raise SystemExit(1)
+    if args.with_analysis:
+        run_default_analysis_for_report()
+    print(f"Report saved to {save_as_html()}")
+    if args.export_csv:
+        print(f"Data saved to {save_data_as_csv()}")
 
 
 if __name__ == "__main__":

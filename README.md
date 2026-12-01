@@ -30,7 +30,44 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
 - Export an HTML report with limited interactibility for sharing:
   - Create reports with `uv run python spot.py`
   - A report for the first file in the input folder (if multiple are present) will
-  be saved in the *report* folder.
+  be saved as *report/SPOTqc-report_\<run name\>.html*, where the run name is the
+  `Run_Tissue_name` from the metadata (or the input file name if that is missing).
+  - Optional flags (can be combined):
+    - `--export-csv` also saves the data with the QC flag columns added as
+    *report/SPOTqc-data_\<run name\>.csv*.
+    - `--with-analysis` also runs the exploratory morphology-marker clustering and
+    includes the Analysis tab (and the cluster/PC columns in the exported CSV).
+  - Example: `uv run python spot.py --export-csv --with-analysis`
+- The export buttons in the live app use the same file names.
+
+### QC checks
+
+QC thresholds are chosen automatically from the `Panel` column (1K, 6K or WTX presets)
+and can be edited in the live app's sidebar. The checks used and their thresholds are
+listed in every report. Only columns present in every AtoMx metadata export are used;
+any check whose columns are missing is skipped and noted in the report.
+
+| Level | Check | 1K | 6K | WTX |
+| ----- | ----- | -- | -- | --- |
+| Cell | Low transcript count | `nCount_RNA < 20` | `< 50` | `< 20` |
+| Cell | High negative-probe proportion | `neg / (RNA + neg) > 0.1` | same | same |
+| Cell | Low complexity | `nCount_RNA / nFeature_RNA ≤ 1` | same | off |
+| Cell | Area outlier | `log10(area) > median + 5 MAD` | same | same |
+| FOV (fail) | Low transcripts per cell | mean `< 100` | mean `< 100` | median `< 42` |
+| FOV (warn) | Low counts vs rest of slide | log10 mean counts/cell `< slide mean − 2.5 SD` | same | same |
+| FOV (warn) | High unassigned-transcript fraction | `> 0.5` | same | same |
+| FOV (warn) | High false-code rate | `> 3 × slide median` | same | same |
+
+- **1K** uses AtoMx's RNA QC defaults. Every check except area reproduces AtoMx's own
+  flags exactly; the area check is an approximation of AtoMx's outlier test.
+- **WTX** uses an FOV rule calibrated in-house on 8 WTX samples. The complexity check is
+  off because, on a ~19k-gene panel, low-count cells routinely have one transcript per gene.
+- **6K** is provisional: Bruker's recommended 50-count cell floor with AtoMx's FOV default,
+  not yet validated on in-house 6K data.
+
+Cells failing any cell check are flagged, and FOVs failing a *fail* check are flagged.
+*Warn* checks are reported only. SPOT flags; it never removes data. Setting a threshold
+to 0 in the sidebar turns that check off.
 
 ### Downloading Metadata
 

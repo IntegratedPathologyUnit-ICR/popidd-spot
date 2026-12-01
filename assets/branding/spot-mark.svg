@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
+  <title>SPOT</title>
+  <rect width="160" height="160" rx="35.2" fill="#0F2F42"/>
+  <g fill="none" stroke="#F4F1E8" stroke-width="8.24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M42.53 20.05H20.05V42.53"/>
+    <path d="M42.53 139.95H20.05V117.47"/>
+    <path d="M117.47 20.05H139.95V42.53"/>
+    <path d="M117.47 139.95H139.95V117.47"/>
+  </g>
+  <g fill="#0E9594">
+    <circle cx="35.04" cy="80.0" r="14.61"/>
+    <circle cx="124.96" cy="80.0" r="14.61"/>
+    <circle cx="57.52" cy="41.06" r="14.61"/>
+    <circle cx="102.48" cy="41.06" r="14.61"/>
+    <circle cx="57.52" cy="118.94" r="14.61"/>
+    <circle cx="102.48" cy="118.94" r="14.61"/>
+  </g>
+  <circle cx="80.0" cy="80.0" r="20.23" fill="#F4C430"/>
+</svg>

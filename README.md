@@ -1,9 +1,9 @@
 [![PyPI version](https://badge.fury.io/py/popidd-spot.svg?icon=si%3Apython)](https://badge.fury.io/py/popidd-spot)
-# POPIDD-SPOT: Spatial Profiling Overview Tool
+# <img src="assets/branding/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
 
 POPIDD-SPOT let's you perform spot checks for spatial transcriptomics datasets and generate shareable reports.
 
-![SPOT Dashboard overview showing the Summmary tab, with a deployed side menu.](img/SPOT_overview.png)
+![SPOT live app showing the Summary tab for a tonsil dataset, with the sidebar open.](assets/img/SPOT_overview.png)
 
 ## Requirements
 
@@ -27,10 +27,14 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
 - Serve a live app for exploration:
   - Run live with `uv run panel serve spot.py`
   - The side toolbar can be used to, among others, load a file into POPIDD-SPOT.
-  - The **Image QC** tab shows a pseudo-multiplex-IF composite of all marker channels,
-  rebuilt from per-cell mean intensities (not the raw image). Channel colours,
-  brightness and visibility can be changed under *Image QC → Channels* in the sidebar.
-  - The **Analysis** tab has its own clustering parameters and run button (live app only).
+  - The app has four tabs:
+    - **Summary**: run information, key metrics, QC flags, spatial plots and the QC checks used.
+    - **QC Metrics**: cell-level distributions, negative probes and the per-FOV metrics table.
+    - **Morphology IF**: a pseudo-IF composite of the morphology marker channels, rebuilt from
+    per-cell mean intensities (not the raw image). Channel colours, brightness and visibility
+    can be changed under *Morphology IF → Channels* in the sidebar.
+    - **Morphology Analysis**: exploratory PCA and clustering of the morphology marker
+    intensities (not gene expression), with its own parameters and run button (live app only).
 - Export an HTML report with limited interactibility for sharing:
   - Create reports with `uv run python spot.py`
   - A report for the first file in the input folder (if multiple are present) will
@@ -40,7 +44,8 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
     - `--export-csv` also saves the data with the QC flag columns added as
     *report/SPOTqc-data_\<run name\>.csv*.
     - `--with-analysis` also runs the exploratory morphology-marker clustering and
-    includes the Analysis tab (and the cluster/PC columns in the exported CSV).
+    includes the Morphology Analysis tab (and the cluster/PC columns in the exported CSV).
+    Without it, the report's Run Information notes that the analysis was not run.
   - Example: `uv run python spot.py --export-csv --with-analysis`
 - The export buttons in the live app use the same file names.
 
@@ -75,12 +80,12 @@ to 0 in the sidebar turns that check off.
 
 ### Downloading Metadata
 
-- Log in into AtoMx and open the study to be exported ![alt text](img/AtoMx_export.png)
+- Log in into AtoMx and open the study to be exported ![alt text](assets/img/AtoMx_export.png)
 - Click on the EXPORT button and select the data to be exported
   - To use SPOT, you only need to export the metadata
-    - Do so by toggling the *Export cell metadata flat csv file* box under the *FlatCSV Files* section ![alt text](img/AtoMx_md.png)
+    - Do so by toggling the *Export cell metadata flat csv file* box under the *FlatCSV Files* section ![alt text](assets/img/AtoMx_md.png)
   - However, all data including the raw results can also be exported, but this may be done only once.
-- After some time, depending on the amount of data being exported, you can click on Show Export Details to see the relevant export information, including username (xxxxx@icr.ac.uk), export server (eu.export.atomx.nanostring.eu), and project name. ![alt text](img/AtoMx_sftp.png)
+- After some time, depending on the amount of data being exported, you can click on Show Export Details to see the relevant export information, including username (xxxxx@icr.ac.uk), export server (eu.export.atomx.nanostring.eu), and project name. ![alt text](assets/img/AtoMx_sftp.png)
   - **Note that these details may vary!**
 - Open a terminal on the folder where metadata will be downloaded
 - Run `sftp xxxxx@icr.ac.uk@eu.export.atomx.nanostring.eu`

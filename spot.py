@@ -2320,7 +2320,9 @@ def image_frame_size(width: float, height: float, longest: int = IMAGE_QC_FRAME_
     return max(1, round(longest * width / height)), longest
 
 
-def build_image_qc_composite(data_revision: int, fov: str, channels: list[dict], resolution: int) -> pn.viewable.Viewable:
+def build_image_qc_composite(
+    data_revision: int, fov: str, channels: list[dict], resolution: int, *, report_mode: bool = False
+) -> pn.viewable.Viewable:
     """Single pseudo-multiplex-IF image of all marker channels."""
     data = cached_channel_grids(data_revision, fov, int(resolution))
     if data is None:
@@ -2346,12 +2348,18 @@ def build_image_qc_composite(data_revision: int, fov: str, channels: list[dict],
         responsive=False,
     )
     hidden = [channel_label(c["name"]) for c in channels if not c["visible"] or c["gain"] <= 0]
+    channels_hint = (
+        "Colours, brightness and visibility can be changed in the live app "
+        f"(**{TAB_MORPHOLOGY_IF} → Channels** in its sidebar)."
+        if report_mode
+        else f"Change colours, brightness and visibility under **{TAB_MORPHOLOGY_IF} → Channels** in the sidebar."
+    )
     note = pn.pane.Markdown(
         f"Pseudo-image rebuilt from per-cell **mean** channel intensities at {data['n_cells']:,} cell centroids, "
         f"not the raw image. Each channel is scaled to the {IMAGE_QC_PERCENTILES[0]:g}–{IMAGE_QC_PERCENTILES[1]:g}th "
         "percentile of its cell intensities."
         + (f" Hidden channels: {', '.join(hidden)}." if hidden else "")
-        + f" Change colours, brightness and visibility under **{TAB_MORPHOLOGY_IF} → Channels** in the sidebar.",
+        + f" {channels_hint}",
         sizing_mode="stretch_width",
         styles={"color": "#6b7280", "font-size": "12px"},
     )
@@ -2443,7 +2451,7 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
         "feature_hist": pn.bind(build_boxed_histogram, filtered_df, "nFeature_RNA", ""),
         "area_hist": pn.bind(build_boxed_histogram, filtered_df, "Area.um2", ""),
         "image_qc_spatial": pn.bind(build_image_qc_composite, state.param.data_revision, fov_select,
-            image_settings.param.channels, image_resolution_select),
+            image_settings.param.channels, image_resolution_select, report_mode=report_mode),
         "variance_explained_plot": pn.bind(build_boxed_variance_explained_plot, filtered_df),
         "pca_loadings_heatmap": pn.bind(build_boxed_pca_loadings_heatmap, filtered_df),
         "pca_scatter": pn.bind(build_boxed_pca_scatter, filtered_df),

@@ -27,6 +27,10 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
 - Serve a live app for exploration:
   - Run live with `uv run panel serve spot.py`
   - The side toolbar can be used to, among others, load a file into POPIDD-SPOT.
+  - The **Image QC** tab shows a pseudo-multiplex-IF composite of all marker channels,
+  rebuilt from per-cell mean intensities (not the raw image). Channel colours,
+  brightness and visibility can be changed under *Image QC → Channels* in the sidebar.
+  - The **Analysis** tab has its own clustering parameters and run button (live app only).
 - Export an HTML report with limited interactibility for sharing:
   - Create reports with `uv run python spot.py`
   - A report for the first file in the input folder (if multiple are present) will

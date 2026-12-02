@@ -96,8 +96,8 @@ BRAND_NAVY = "#0F2F42"  # header text and logo tile (8.5:1 contrast on the yello
 # Tab names (also used for the matching sidebar sections and in-app hints)
 TAB_SUMMARY = "Summary"
 TAB_QC_METRICS = "QC Metrics"
-TAB_MORPHOLOGY_IF = "Morphology IF"
-TAB_MORPHOLOGY_ANALYSIS = "Morphology Analysis"
+TAB_PSEUDO_IF = "Pseudo-IF"
+TAB_IF_PHENOTYPES = "IF Phenotypes"
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +142,7 @@ SPATIAL_CATEGORY_COLORS = [
 
 
 # ---------------------------------------------------------------------------
-# Morphology IF tab (pseudo-IF composite)
+# Pseudo-IF tab (composite of the morphology-marker channels)
 # ---------------------------------------------------------------------------
 # The composite is rebuilt from per-cell mean channel intensities (Mean.* columns)
 # at cell centroids; it is not the raw image. Each cell is drawn as a Gaussian blob
@@ -284,7 +284,9 @@ RUN_INFO_FIELDS = (
 # ---------------------------------------------------------------------------
 # Clustering Defaults (MiniBatchKMeans)
 # ---------------------------------------------------------------------------
-KMEANS_N_CLUSTERS_DEFAULT = 6
+# k = 4 matches what the five standard CosMx morphology markers can separate: PanCK-high (epithelial),
+# CD45-high (lymphoid), CD68-high (myeloid) and marker-low (mostly stromal) cells.
+KMEANS_N_CLUSTERS_DEFAULT = 4
 KMEANS_N_CLUSTERS_MIN = 2
 KMEANS_N_CLUSTERS_MAX = 50
 KMEANS_N_CLUSTERS_STEP = 1
@@ -297,6 +299,9 @@ KMEANS_BATCH_SIZE_DEFAULT = max(8_192, 256 * N_CPU_CORES)
 KMEANS_BATCH_SIZE_DEFAULT = min(KMEANS_BATCH_SIZE_DEFAULT, 65_536)
 
 KMEANS_MAX_ITER_DEFAULT = 100
+# Independent MiniBatchKMeans runs (seeds 42, 43, ...); the run with the lowest inertia on all cells is kept.
+# A single run can settle in a poorer local optimum that depends on the seed.
+KMEANS_N_INIT_DEFAULT = 5
 KMEANS_MAX_ITER_MIN = 20
 KMEANS_MAX_ITER_MAX = 300
 KMEANS_MAX_ITER_STEP = 10
@@ -912,7 +917,7 @@ qc_preset_select.param.watch(on_qc_preset_changed, "value")
 apply_qc_button.on_click(apply_qc_thresholds)
 
 
-# --- Morphology IF channels ---
+# --- Pseudo-IF channels ---
 class ImageChannelSettings(param.Parameterized):
     """Display settings per marker channel: list of {name, color, visible, gain}."""
 
@@ -1042,7 +1047,7 @@ clustering_status_pane = pn.pane.Alert("", alert_type="info", visible=False, siz
 
 
 def set_clustering_status(message: str, level: str = "info") -> None:
-    """Status shown both in the sidebar and in the Morphology Analysis tab, next to the Apply button."""
+    """Status shown both in the sidebar and in the IF Phenotypes tab, next to the Apply button."""
     set_status(message, level)
     clustering_status_pane.object = message
     clustering_status_pane.alert_type = level
@@ -1102,10 +1107,14 @@ apply_clustering_button.on_click(apply_clustering_to_state)
 
 clustering_card = pn.Card(
     pn.pane.Markdown(
-        "Exploratory MiniBatchKMeans clustering of PCA-reduced morphology-marker (IF) intensities. Defaults:\n\n"
-        f"- `n_clusters={KMEANS_N_CLUSTERS_DEFAULT}` balances phenotypic resolution and interpretability.\n"
+        "Exploratory MiniBatchKMeans clustering of PCA-reduced immunofluorescence (morphology-marker) intensities. "
+        "Defaults:\n\n"
+        f"- `n_clusters={KMEANS_N_CLUSTERS_DEFAULT}` matches what the standard CosMx markers separate: PanCK-high "
+        "(epithelial), CD45-high (lymphoid), CD68-high (myeloid) and marker-low (mostly stromal) cells. "
+        "Raise it to split these further.\n"
         f"- `batch_size={KMEANS_BATCH_SIZE_DEFAULT:,}` gives stable mini-batch updates while remaining memory efficient.\n"
-        f"- `max_iter={KMEANS_MAX_ITER_DEFAULT}` is a practical speed/convergence trade-off for interactive use.",
+        f"- `max_iter={KMEANS_MAX_ITER_DEFAULT}` is a practical speed/convergence trade-off for interactive use.\n"
+        f"- The best of {KMEANS_N_INIT_DEFAULT} runs (lowest inertia on all cells) is kept, so results do not depend on a single random start.",
         sizing_mode="stretch_width",
     ),
     pn.FlexBox(
@@ -1338,9 +1347,9 @@ def compute_pca_clustering(
 ) -> pd.DataFrame:
     """Compute PCA and fast MiniBatchKMeans clustering on complete-case marker data.
 
-    Uses the per-cell mean intensity of the morphology/IF channels (Mean.* columns,
+    Uses the per-cell mean intensity of the immunofluorescence (morphology-marker) channels (Mean.* columns,
     whose names vary by export), log1p-transformed and standardised. Clusters
-    reflect morphology-marker intensity, not transcriptomic cell types.
+    reflect IF marker intensity, not transcriptomic cell types.
 
     Args:
         df: Input DataFrame with marker columns.
@@ -1391,15 +1400,22 @@ def compute_pca_clustering(
 
         set_status("Clustering PCA scores with MiniBatchKMeans...", "info")
 
-        clusterer = MiniBatchKMeans(
-            n_clusters=n_clusters,
-            batch_size=batch_size,
-            max_iter=max_iter,
-            n_init="auto",
-            random_state=42,
-            reassignment_ratio=0.01,
-        )
-        cluster_labels = clusterer.fit_predict(pc_scores)
+        # MiniBatchKMeans picks among its own n_init starts by inertia on one mini-batch, which is
+        # noisy; fit independent runs and keep the one with the lowest inertia on all cells.
+        best_inertia, cluster_labels = np.inf, None
+        for run in range(KMEANS_N_INIT_DEFAULT):
+            clusterer = MiniBatchKMeans(
+                n_clusters=n_clusters,
+                batch_size=batch_size,
+                max_iter=max_iter,
+                n_init=1,
+                random_state=42 + run,
+                reassignment_ratio=0.01,
+            )
+            labels = clusterer.fit_predict(pc_scores)
+            inertia = -clusterer.score(pc_scores)
+            if inertia < best_inertia:
+                best_inertia, cluster_labels = inertia, labels
 
         result = df.copy()
 
@@ -1428,6 +1444,8 @@ def compute_pca_clustering(
         result.attrs["kmeans_n_clusters"] = int(n_clusters)
         result.attrs["kmeans_batch_size"] = int(batch_size)
         result.attrs["kmeans_max_iter"] = int(max_iter)
+        result.attrs["kmeans_n_init"] = int(KMEANS_N_INIT_DEFAULT)
+        result.attrs["kmeans_inertia"] = float(best_inertia)
         result.attrs["n_complete_case_cells"] = int(n_rows)
         result.attrs["n_excluded_incomplete_cells"] = int(len(df) - n_rows)
 
@@ -2188,10 +2206,10 @@ def build_run_info(df: pd.DataFrame | None, filename: str, thr: QCThresholds, de
     if has_analysis_results(df):
         a = df.attrs
         analysis = (f"{a.get('cluster_algorithm', 'MiniBatchKMeans')}, {a.get('kmeans_n_clusters')} clusters "
-                    f"(see the {TAB_MORPHOLOGY_ANALYSIS} tab)")
+                    f"(see the {TAB_IF_PHENOTYPES} tab)")
     else:
-        analysis = f"Not run (optional; reports only include the {TAB_MORPHOLOGY_ANALYSIS} tab when it is)"
-    items.append(("Morphology analysis", analysis))
+        analysis = f"Not run (optional; reports only include the {TAB_IF_PHENOTYPES} tab when it is)"
+    items.append(("IF phenotypes", analysis))
     items.append(("Report generated", f"{datetime.now():%Y-%m-%d %H:%M}"))
 
     rows = "".join(
@@ -2350,9 +2368,9 @@ def build_image_qc_composite(
     hidden = [channel_label(c["name"]) for c in channels if not c["visible"] or c["gain"] <= 0]
     channels_hint = (
         "Colours, brightness and visibility can be changed in the live app "
-        f"(**{TAB_MORPHOLOGY_IF} → Channels** in its sidebar)."
+        f"(**{TAB_PSEUDO_IF} → Channels** in its sidebar)."
         if report_mode
-        else f"Change colours, brightness and visibility under **{TAB_MORPHOLOGY_IF} → Channels** in the sidebar."
+        else f"Change colours, brightness and visibility under **{TAB_PSEUDO_IF} → Channels** in the sidebar."
     )
     note = pn.pane.Markdown(
         f"Pseudo-image rebuilt from per-cell **mean** channel intensities at {data['n_cells']:,} cell centroids, "
@@ -2510,9 +2528,9 @@ def build_qc_metrics_tab(views: Mapping[str, object]) -> pn.Column:
     )
 
 
-def build_morphology_if_tab(views: Mapping[str, object]) -> pn.Column:
+def build_pseudo_if_tab(views: Mapping[str, object]) -> pn.Column:
     return pn.Column(
-        pn.pane.Markdown("### Pseudo-IF Composite of Morphology Markers"),
+        pn.pane.Markdown("### Pseudo-IF Composite of the Morphology Markers"),
         views["image_qc_spatial"],
         sizing_mode="stretch_both",
         styles={"overflow-y": "auto"},
@@ -2529,19 +2547,20 @@ def analysis_run_summary(df: pd.DataFrame | None) -> pn.viewable.Viewable:
     return pn.pane.Markdown(
         f"**Clustering run:** {a.get('cluster_algorithm', 'MiniBatchKMeans')} with "
         f"`n_clusters={a.get('kmeans_n_clusters')}`, `batch_size={a.get('kmeans_batch_size', 0):,}`, "
-        f"`max_iter={a.get('kmeans_max_iter')}`.{cells}",
+        f"`max_iter={a.get('kmeans_max_iter')}`, best of `n_init={a.get('kmeans_n_init', 1)}` runs.{cells}",
         sizing_mode="stretch_width",
     )
 
 
-def build_morphology_analysis_tab(views: Mapping[str, object], report_mode: bool = False) -> pn.Column:
+def build_if_phenotypes_tab(views: Mapping[str, object], report_mode: bool = False) -> pn.Column:
     # Controls only in the live app: a static report cannot run anything.
     controls = [] if report_mode else [clustering_card, clustering_status_pane]
     return pn.Column(
-        pn.pane.Markdown("### Morphology Analysis: PCA &amp; Clustering"),
+        pn.pane.Markdown("### IF Phenotypes: PCA &amp; Clustering of Marker Intensities"),
         pn.pane.Alert(
-            "**Exploratory only.** Clusters are computed from the per-cell mean intensity of the morphology/IF "
-            "staining channels (`Mean.*` columns), not from gene expression, so they are **not cell types**. "
+            "**Exploratory only.** Clusters are computed from the per-cell mean intensity of the immunofluorescence "
+            "(morphology-marker) channels (`Mean.*` columns), not from gene expression: they are marker-defined "
+            "phenotypes, **not transcriptomic cell types**. "
             "Intensities are log1p-transformed and standardised before PCA and MiniBatchKMeans; the number of "
             "clusters is user-chosen. Cells with missing marker values are excluded.",
             alert_type="warning",
@@ -2592,12 +2611,12 @@ def create_tabs(views: Mapping[str, object], report_mode: bool = False) -> pn.Ta
     tabs = [
         (TAB_SUMMARY, build_summary_tab(views)),
         (TAB_QC_METRICS, build_qc_metrics_tab(views)),
-        (TAB_MORPHOLOGY_IF, build_morphology_if_tab(views)),
+        (TAB_PSEUDO_IF, build_pseudo_if_tab(views)),
     ]
     # Static reports only include the analysis tab when clustering was actually run
     # (the Run Information table says so when it was not).
     if not report_mode or has_analysis_results(state.data):
-        tabs.append((TAB_MORPHOLOGY_ANALYSIS, build_morphology_analysis_tab(views, report_mode=report_mode)))
+        tabs.append((TAB_IF_PHENOTYPES, build_if_phenotypes_tab(views, report_mode=report_mode)))
     return pn.Tabs(
         *tabs,
         dynamic=False,
@@ -2733,7 +2752,7 @@ def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
             collapsed=True,
             sizing_mode="stretch_width",
         ),
-        pn.pane.Markdown(f"### {TAB_MORPHOLOGY_IF}"),
+        pn.pane.Markdown(f"### {TAB_PSEUDO_IF}"),
         pn.Card(
             pn.pane.Markdown(
                 "Colour, brightness and visibility of each channel in the composite. Changes apply immediately."
@@ -2877,12 +2896,12 @@ def run_default_analysis_for_report() -> None:
         )
 
 def main() -> None:
-    """Entry point: save a static HTML report (optionally with morphology-marker clustering)."""
+    """Entry point: save a static HTML report (optionally with IF marker-intensity clustering)."""
     parser = argparse.ArgumentParser(description="Generate a static SPOT QC report for the first CSV in the input folder.")
     parser.add_argument(
         "--with-analysis",
         action="store_true",
-        help="Run exploratory PCA/clustering on morphology-marker intensities and include the Morphology Analysis tab.",
+        help="Run exploratory PCA/clustering on the IF marker intensities and include the IF Phenotypes tab.",
     )
     parser.add_argument(
         "--export-csv",

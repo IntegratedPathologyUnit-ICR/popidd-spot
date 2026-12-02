@@ -30,11 +30,12 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
   - The app has four tabs:
     - **Summary**: key metrics, QC flags and spatial plots, then the run information next to the QC checks used.
     - **QC Metrics**: cell-level distributions, negative probes and the per-FOV metrics table.
-    - **Morphology IF**: a pseudo-IF composite of the morphology marker channels, rebuilt from
+    - **Pseudo-IF**: a composite of the immunofluorescence (morphology marker) channels, rebuilt from
     per-cell mean intensities (not the raw image). Channel colours, brightness and visibility
-    can be changed under *Morphology IF → Channels* in the sidebar.
-    - **Morphology Analysis**: exploratory PCA and clustering of the morphology marker
-    intensities (not gene expression), with its own parameters and run button (live app only).
+    can be changed under *Pseudo-IF → Channels* in the sidebar.
+    - **IF Phenotypes**: exploratory PCA and clustering of the IF marker intensities
+    (not gene expression), with its own parameters and run button (live app only). The default
+    of 4 clusters separates PanCK-high, CD45-high, CD68-high and marker-low cells.
 - Export an HTML report with limited interactibility for sharing:
   - Create reports with `uv run python spot.py`
   - A report for the first file in the input folder (if multiple are present) will
@@ -43,8 +44,8 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
   - Optional flags (can be combined):
     - `--export-csv` also saves the data with the QC flag columns added as
     *report/SPOTqc-data_\<run name\>.csv*.
-    - `--with-analysis` also runs the exploratory morphology-marker clustering and
-    includes the Morphology Analysis tab (and the cluster/PC columns in the exported CSV).
+    - `--with-analysis` also runs the exploratory IF marker clustering and
+    includes the IF Phenotypes tab (and the cluster/PC columns in the exported CSV).
     Without it, the report's Run Information notes that the analysis was not run.
   - Example: `uv run python spot.py --export-csv --with-analysis`
 - The export buttons in the live app use the same file names.

@@ -24,6 +24,7 @@ import param
 from bokeh.models import BoxZoomTool, ColorBar, CustomJSTickFormatter, FixedTicker, Range1d
 from holoviews import dim
 from matplotlib import colormaps, colors as mcolors
+from scipy.stats import t as student_t
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.decomposition import PCA
@@ -199,7 +200,7 @@ class QCThresholds:
     cell_min_counts: float = 20  # flag if nCount_RNA < value
     cell_max_prop_negative: float = 0.1  # flag if nCount_negprobes / (nCount_RNA + nCount_negprobes) > value
     cell_min_complexity: float = 1.0  # flag if nCount_RNA / nFeature_RNA <= value
-    cell_area_mad_k: float = 5.0  # flag if log10(Area.um2) > slide median + k * MAD
+    cell_area_grubbs_alpha: float = 0.01  # flag high log10(Area.um2) outliers per slide: one-sided Grubbs' test at this alpha
     # FOV-level (fail)
     fov_counts_metric: str = "mean"  # per-FOV summary of nCount_RNA per cell: "mean" or "median"
     fov_min_counts: float = 100  # flag FOV if its per-cell mean/median nCount_RNA < value
@@ -231,7 +232,7 @@ QC_PRESETS: dict[str, QCThresholds] = {
 
 QC_PRESET_NOTES = {
     "1K": "AtoMx RNA QC defaults (verified to reproduce AtoMx flags).",
-    "6K": "Provisional: Bruker's 50-count cell floor and AtoMx FOV default; not yet validated on in-house 6K data.",
+    "6K": "Bruker's 50-count cell floor; other checks use AtoMx defaults. Tested on 6K exports.",
     "WTX": "FOV rule calibrated in-house on 8 WTX samples; complexity check disabled for the ~19k-gene panel.",
     "Unknown": "Panel not recognised; using 1K defaults.",
 }
@@ -247,7 +248,7 @@ QC_THRESHOLD_LABELS = {
     "cell_min_counts": "Cell: min transcripts (nCount_RNA)",
     "cell_max_prop_negative": "Cell: max neg-probe proportion",
     "cell_min_complexity": "Cell: min complexity (nCount/nFeature), flag if ≤ (0 = off)",
-    "cell_area_mad_k": "Cell: area outlier (log-area MADs above median)",
+    "cell_area_grubbs_alpha": "Cell: area outlier, Grubbs' test α (log area, per slide)",
     "fov_min_counts": "FOV: min transcripts per cell (mean/median as selected)",
     "fov_color_center": "FOV map: colour midpoint",
     "fov_relative_z": "FOV (warn): SDs below slide average (log10 mean counts)",
@@ -638,6 +639,40 @@ def check_enabled(value: float | None) -> bool:
     return value is not None and value > 0
 
 
+def grubbs_high_outliers(values: np.ndarray, alpha: float, chunk: int = 1024) -> np.ndarray:
+    """Iterative one-sided (high) Grubbs' test: boolean mask of the values removed as outliers.
+
+    The largest value is removed while it is a significant outlier at `alpha`, then the test is
+    repeated on the rest, as AtoMx's cell area check does on log10(area). Equivalent to the
+    remove-and-retest loop, but computed in one pass over the sorted values. NaNs are never flagged.
+    """
+    x = np.asarray(values, dtype=float)
+    out = np.zeros(len(x), dtype=bool)
+    ok = np.flatnonzero(np.isfinite(x))
+    if len(ok) < 3:
+        return out
+    order = ok[np.argsort(x[ok], kind="stable")[::-1]]  # largest first
+    v = x[order] - x[ok].mean()  # centred for numerical stability
+    n_k = np.arange(len(v), 2, -1)  # sample size before each removal (down to 3)
+    rest_sum = np.cumsum(v[::-1])[::-1][: len(n_k)]  # sum of the values still in the sample
+    rest_sq = np.cumsum((v * v)[::-1])[::-1][: len(n_k)]
+    mean = rest_sum / n_k
+    var = np.maximum(rest_sq - n_k * mean**2, 0) / (n_k - 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        g = (v[: len(n_k)] - mean) / np.sqrt(var)
+    n_out = len(n_k)
+    for start in range(0, len(n_k), chunk):  # critical values only as far as needed
+        n = n_k[start:start + chunk]
+        t = student_t.ppf(1 - alpha / n, n - 2)
+        g_crit = (n - 1) / np.sqrt(n) * np.sqrt(t**2 / (n - 2 + t**2))
+        stop = np.flatnonzero(~(g[start:start + chunk] > g_crit))  # not significant (or zero variance)
+        if stop.size:
+            n_out = start + int(stop[0])
+            break
+    out[order[:n_out]] = True
+    return out
+
+
 def apply_qc(df: pd.DataFrame | None, thr: QCThresholds) -> tuple[pd.DataFrame, list[str]]:
     """Add per-cell and per-FOV QC flag columns. Returns (dataframe, notes about skipped checks)."""
     if df is None or df.empty:
@@ -679,13 +714,16 @@ def apply_qc(df: pd.DataFrame | None, thr: QCThresholds) -> tuple[pd.DataFrame, 
         out["qc_cell_low_complexity"] = zeros
         notes.append("Complexity check skipped: no `nFeature_RNA` column.")
 
-    if not check_enabled(thr.cell_area_mad_k):
+    if not check_enabled(thr.cell_area_grubbs_alpha):
         out["qc_cell_area_outlier"] = zeros
     elif area_col:
-        log_area = np.log10(safe_numeric(out[area_col]).where(lambda s: s > 0))
-        med = log_area.median()
-        mad = 1.4826 * (log_area - med).abs().median()
-        out["qc_cell_area_outlier"] = (log_area > med + thr.cell_area_mad_k * mad).astype(np.int8)
+        log_area = np.log10(safe_numeric(out[area_col]).where(lambda s: s > 0)).to_numpy(dtype=float)
+        area_flag = np.zeros(len(out), dtype=np.int8)
+        slide_col = col(out, "slide")
+        groups = out.groupby(slide_col, sort=False).indices.values() if slide_col else [np.arange(len(out))]
+        for idx in groups:  # like AtoMx, the test runs on each slide separately
+            area_flag[idx] = grubbs_high_outliers(log_area[idx], thr.cell_area_grubbs_alpha)
+        out["qc_cell_area_outlier"] = area_flag
     else:
         out["qc_cell_area_outlier"] = zeros
         notes.append("Area outlier check skipped: no `Area.um2` column.")
@@ -862,7 +900,8 @@ def _make_qc_widget(field: str, label: str):
     default = getattr(QC_PRESETS["Unknown"], field)
     if field == "fov_counts_metric":
         return pn.widgets.Select(name="FOV: per-cell summary for FOV rule", options=list(FOV_COUNTS_METRICS), value=default)
-    return pn.widgets.FloatInput(name=label, value=float(default), start=0)
+    step = 0.005 if field.endswith("_alpha") else 0.1
+    return pn.widgets.FloatInput(name=label, value=float(default), start=0, end=1 if field.endswith("_alpha") else None, step=step)
 
 
 # Ordered as shown in the sidebar; the metric selector sits just before the FOV threshold.
@@ -2134,7 +2173,7 @@ def build_qc_checks_table(df: pd.DataFrame | None, thr: QCThresholds) -> pn.view
         "qc_cell_low_counts": ("nCount_RNA <", thr.cell_min_counts),
         "qc_cell_high_negprobe": ("neg / (RNA + neg) >", thr.cell_max_prop_negative),
         "qc_cell_low_complexity": ("nCount / nFeature ≤", thr.cell_min_complexity),
-        "qc_cell_area_outlier": ("log area > median + k·MAD, k =", thr.cell_area_mad_k),
+        "qc_cell_area_outlier": ("log area high outlier, one-sided Grubbs' test per slide, α =", thr.cell_area_grubbs_alpha),
         "qc_fov_low_counts": (f"{thr.fov_counts_metric} nCount_RNA per cell <", thr.fov_min_counts),
         "qc_fov_low_relative": ("log10 mean counts/cell < slide mean − z·SD, z =", thr.fov_relative_z),
         "qc_fov_high_unassigned": ("unassigned transcript fraction >", thr.fov_max_unassigned),

@@ -62,18 +62,18 @@ any check whose columns are missing is skipped and noted in the report.
 | Cell | Low transcript count | `nCount_RNA < 20` | `< 50` | `< 20` |
 | Cell | High negative-probe proportion | `neg / (RNA + neg) > 0.1` | same | same |
 | Cell | Low complexity | `nCount_RNA / nFeature_RNA ≤ 1` | same | off |
-| Cell | Area outlier | `log10(area) > median + 5 MAD` | same | same |
+| Cell | Area outlier | `log10(area)` high outlier, one-sided Grubbs' test per slide, `α = 0.01` | same | same |
 | FOV (fail) | Low transcripts per cell | mean `< 100` | mean `< 100` | median `< 42` |
 | FOV (warn) | Low counts vs rest of slide | log10 mean counts/cell `< slide mean − 2.5 SD` | same | same |
 | FOV (warn) | High unassigned-transcript fraction | `> 0.5` | same | same |
 | FOV (warn) | High false-code rate | `> 3 × slide median` | same | same |
 
-- **1K** uses AtoMx's RNA QC defaults. Every check except area reproduces AtoMx's own
-  flags exactly; the area check is an approximation of AtoMx's outlier test.
+- **1K** uses AtoMx's RNA QC defaults and reproduces AtoMx's own flags exactly, including
+  the area check (an iterative one-sided Grubbs' test on log10 cell area, run per slide).
 - **WTX** uses an FOV rule calibrated in-house on 8 WTX samples. The complexity check is
   off because, on a ~19k-gene panel, low-count cells routinely have one transcript per gene.
-- **6K** is provisional: Bruker's recommended 50-count cell floor with AtoMx's FOV default,
-  not yet validated on in-house 6K data.
+- **6K** uses Bruker's recommended 50-count cell floor; the other checks use AtoMx's defaults.
+  It has been tested on 6K exports.
 
 Cells failing any cell check are flagged, and FOVs failing a *fail* check are flagged.
 *Warn* checks are reported only. SPOT flags; it never removes data. Setting a threshold

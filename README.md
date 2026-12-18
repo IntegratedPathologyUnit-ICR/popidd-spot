@@ -79,6 +79,13 @@ Clone the repository, then run SPOT from it with `uv run popidd-spot` (and `uv r
 *popidd_spot/* take effect on the next run. The older `uv run panel serve spot.py` and
 `uv run python spot.py` still work in 0.4.0, but are deprecated.
 
+- Tests: `uv run pytest` (about 20 s; `-m "not slow"` skips the end-to-end run of the command). With coverage:
+  `uv run coverage run -m pytest && uv run coverage report`.
+- Lint and file checks run on each commit once the hooks are installed with `uv run pre-commit install`
+  (once per clone), or by hand with `uv run pre-commit run --all-files`.
+- The sample data's QC flag counts are pinned in *tests/test_sample.py*: a change to the QC that alters
+  them fails the tests until the new counts are checked and updated there.
+
 ### QC checks
 
 QC thresholds are chosen automatically from the `Panel` column (1K, 6K or WTX presets)

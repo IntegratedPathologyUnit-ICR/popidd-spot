@@ -60,9 +60,36 @@ popidd_spot = ["assets/*.svg"]
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
     "ipykernel>=7.2.0",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.uv]
 # Rebuild the package metadata when the version in __init__.py changes (it is the single source of truth).
 cache-keys = [{ file = "pyproject.toml" }, { file = "popidd_spot/__init__.py" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+markers = ["slow: runs the installed `popidd-spot` command in a subprocess (deselect with -m 'not slow')"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# Errors only (pyflakes + pycodestyle errors), pinned because ruff's default set changes across versions.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.coverage.run]
+source = ["popidd_spot"]
+branch = true
+
+[tool.coverage.report]
+# CI fails below this (80% at 0.4.0). Most of the rest is the live app's widget and button callbacks, which only
+# run in a browser session. The end-to-end test runs SPOT in a subprocess, which is not measured.
+fail_under = 75
+show_missing = true
+skip_covered = true

@@ -422,11 +422,11 @@ def get_marker_columns(
     include_max: bool = False
 ) -> list[str]:
     """Extract Mean.* marker columns (and optionally Max.*) for analysis.
-    
+
     Args:
         df: Input DataFrame.
         include_max: If True, also include Max.* columns (for PCA/clustering).
-    
+
     Returns:
         Sorted list of marker column names, with Mean.DAPI first if present.
     """
@@ -468,7 +468,7 @@ def prepare_marker_matrix_for_analysis(
     for c in marker_cols:
         s = work[c]
         if pd.api.types.is_numeric_dtype(s):
-            numeric_parts.append(s.astype("float32", copy=False))
+            numeric_parts.append(s.astype("float32"))  # copy-on-write (pandas 3) copies only if needed
         else:
             numeric_parts.append(pd.to_numeric(s, errors="coerce").astype("float32"))
 
@@ -1426,7 +1426,7 @@ def compute_pca_clustering(
         n_clusters: Number of clusters for MiniBatchKMeans.
         batch_size: Batch size for MiniBatchKMeans.
         max_iter: Maximum iterations for MiniBatchKMeans.
-    
+
     Returns:
         DataFrame with added PCA and clustering columns, with metadata in df.attrs.
     """
@@ -2507,10 +2507,10 @@ def build_boxed_pca_scatter(df: pd.DataFrame | None):
 
 def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
     """Create reactive bindings for all UI components.
-    
+
     Args:
         report_mode: If True, creates static bindings for HTML export.
-    
+
     Returns:
         Dictionary mapping view names to bound components.
     """
@@ -2526,12 +2526,12 @@ def make_component_bindings(report_mode: bool = False) -> dict[str, object]:
         "qc_checks": pn.bind(lambda df: build_qc_checks_table(df, state.qc_thresholds), filtered_df),
         "indicators": pn.bind(create_indicators, cell_stats),
         "qc_flag_cards": pn.bind(create_qc_flag_cards, filtered_df),
-        "linked_spatial_views": pn.bind(build_linked_spatial_views, filtered_df, 
+        "linked_spatial_views": pn.bind(build_linked_spatial_views, filtered_df,
             color_by_select, report_mode=report_mode),
         "qc_metrics_tbl": pn.bind(build_qc_metrics_table, filtered_df),
-        "negprobes_hist": pn.bind(build_boxed_histogram, filtered_df, 
+        "negprobes_hist": pn.bind(build_boxed_histogram, filtered_df,
             "nCount_negprobes", ""),
-        "rna_vs_negprobes": pn.bind(build_boxed_scatter, filtered_df, 
+        "rna_vs_negprobes": pn.bind(build_boxed_scatter, filtered_df,
             "nCount_RNA", "nCount_negprobes", ""),
         "metrics_jointplot": pn.bind(build_boxed_metrics_plot, filtered_df,
             "nCount_RNA", "nFeature_RNA", "Area.um2", ""),
@@ -2776,10 +2776,10 @@ def styled_template(report_mode: bool, **kwargs) -> pn.template.BootstrapTemplat
 
 def create_template(report_mode: bool = False) -> pn.template.BootstrapTemplate:
     """Create the main Panel BootstrapTemplate for the application.
-    
+
     Args:
         report_mode: If True, creates a static template for HTML export.
-    
+
     Returns:
         Configured BootstrapTemplate instance.
     """

@@ -1,0 +1,129 @@
+name: Release
+# Publishes to PyPI when main holds a version that has no v<version> tag yet. A merge without a version bump
+# publishes nothing.
+#
+# To release: in a branch, bump the version with `uv version --bump minor` (or patch, major), which updates
+# pyproject.toml and uv.lock, and open a pull request. Its "Release preview" check says whether merging will release,
+# and its "Package" and "Installed wheel" checks build and test the package. Once merged, this workflow runs the full
+# CI again, publishes the files it built to PyPI, tags v<version>, creates a GitHub Release (which Zenodo archives,
+# once the repository is switched on there) and uploads coverage to Codecov.
+#
+# One-time setup:
+# 1. pypi.org -> Your projects -> popidd-spot -> Manage -> Publishing: add a trusted publisher for this repository's
+#    owner and name, workflow "release.yaml", environment "pypi". (The project exists already, so this is not a
+#    "pending" publisher.) API tokens are then no longer needed for this project.
+# 2. GitHub -> Settings -> Environments: create "pypi". Optionally add yourself as a required reviewer (where your
+#    plan allows it) so each release waits for your approval.
+# 3. Optional: enable the repository on codecov.io. Uploads use OIDC, so no token is needed.
+# 4. Optional: zenodo.org -> GitHub: switch the repository on, before the first release to archive.
+# 5. GitHub -> Settings -> Secrets and variables -> Actions -> Variables: add PYPI_RELEASES = true. Until then, real
+#    releases are off: this workflow only reports what it would release.
+# If a release fails (say, the trusted publisher was misconfigured), fix the cause and re-run the failed jobs, or run
+# this workflow by hand on main (Actions -> Release -> Run workflow).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release # fixed name, so that it differs from the group of the CI run this workflow calls
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: New version?
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        uses: ./.github/actions/package-version
+      - id: decide
+        env:
+          RELEASED: ${{ steps.version.outputs.released }}
+          TAG: ${{ steps.version.outputs.tag }}
+          ENABLED: ${{ vars.PYPI_RELEASES }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main only, not from $GITHUB_REF_NAME"
+            exit 1
+          elif [ "$RELEASED" = true ]; then
+            echo "$TAG is already released: nothing to publish" >> "$GITHUB_STEP_SUMMARY"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$ENABLED" != true ]; then
+            echo "::notice title=Releases off::$TAG would be released, but the repository variable PYPI_RELEASES is not 'true'"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing $TAG" >> "$GITHUB_STEP_SUMMARY"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    # The full CI, including the "Package" job that builds and checks the files published below (artifact "dist").
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    uses: ./.github/workflows/test.yaml
+
+  publish:
+    name: Publish to PyPI
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ needs.version.outputs.name }}/${{ needs.version.outputs.version }}/
+    permissions:
+      id-token: write # trusted publishing: PyPI accepts this workflow's OIDC token, so no API token is stored
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Lets a re-run finish the release (tag, GitHub Release) if publishing succeeded but a later job failed.
+          skip-existing: true
+
+  github-release:
+    name: Tag and GitHub Release
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --generate-notes
+
+  codecov:
+    # Only releases are uploaded, so the coverage badge shows the latest released version.
+    name: Upload coverage to Codecov
+    needs: [version, test, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov accepts this workflow's OIDC token, so no CODECOV_TOKEN secret is needed
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage-xml
+      - uses: codecov/codecov-action@v7
+        with:
+          files: coverage.xml
+          use_oidc: true
+          fail_ci_if_error: false

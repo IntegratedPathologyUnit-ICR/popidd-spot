@@ -4,7 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "popidd-spot"
-dynamic = ["version"]  # read from popidd_spot/__init__.py
+# The single source of the version. Bump it with `uv version --bump minor` (or patch, major) in a pull request:
+# merging a new version into main releases it (see .github/workflows/release.yaml).
+version = "0.4.0"
 description = "POPIDD's SPOT: Spatial Profiling Overview Tool, quality control for spatial transcriptomics exports from AtoMx"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -49,9 +51,6 @@ Repository = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot"
 Changelog = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/releases"
 Issues = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/issues"
 
-[tool.setuptools.dynamic]
-version = {attr = "popidd_spot.__version__"}
-
 [tool.setuptools.packages.find]
 include = ["popidd_spot"]
 
@@ -66,10 +65,6 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.8",
 ]
-
-[tool.uv]
-# Rebuild the package metadata when the version in __init__.py changes (it is the single source of truth).
-cache-keys = [{ file = "pyproject.toml" }, { file = "popidd_spot/__init__.py" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

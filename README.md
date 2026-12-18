@@ -85,6 +85,10 @@ Clone the repository, then run SPOT from it with `uv run popidd-spot` (and `uv r
   (once per clone), or by hand with `uv run pre-commit run --all-files`.
 - The sample data's QC flag counts are pinned in *tests/test_sample.py*: a change to the QC that alters
   them fails the tests until the new counts are checked and updated there.
+- Releasing: bump the version in a branch with `uv version --bump minor` (or `patch`, `major`), open a pull
+  request and merge it. Merging a version that has no `v<version>` tag yet publishes it to PyPI, tags it and
+  creates a GitHub Release; merges that do not bump the version publish nothing. See
+  *.github/workflows/release.yaml* for the one-time setup, including the `PYPI_RELEASES` switch.
 
 ### QC checks
 

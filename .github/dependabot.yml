@@ -1,0 +1,13 @@
+# Keeps the GitHub Actions used in .github/workflows up to date: one grouped pull request a month,
+# tested by CI like any other. Python dependencies are refreshed with `uv lock --upgrade` instead.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ["*"]

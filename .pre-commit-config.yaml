@@ -1,0 +1,29 @@
+# Install once per clone with: uv run pre-commit install
+# ruff runs through `uv run`, so it uses the exact version pinned in uv.lock. The tests are not run here
+# (about 20 s): run them with `uv run pytest`; CI runs them on every push.
+minimum_pre_commit_version: "4.4.0"
+
+# The sample data and the example report are generated files: leave them byte for byte as they are.
+exclude: ^(input|report)/
+
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff check
+        entry: uv run ruff check --force-exclude
+        language: unsupported
+        types: [python]
+        require_serial: true
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1000"]
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: ["--markdown-linebreak-ext=md"]  # two trailing spaces are a line break in Markdown

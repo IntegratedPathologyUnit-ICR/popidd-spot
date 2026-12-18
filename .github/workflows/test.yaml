@@ -35,11 +35,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep in step with the classifiers in pyproject.toml; the PyPI badge reads those.
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        # The oldest and newest Python in the classifiers of pyproject.toml (which the PyPI badge reads): versions
+        # in between rarely break when both ends pass. Keep the ends in step with the classifiers.
+        python-version: ["3.11", "3.14"]
     env:
       # This run's coverage goes to the job summary, and Release uploads it to Codecov.
-      COVERAGE_PYTHON: "3.12"
+      COVERAGE_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2

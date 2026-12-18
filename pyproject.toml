@@ -49,6 +49,7 @@ dependencies = [
 popidd-spot = "popidd_spot.cli:main"
 
 [project.urls]
+"Run in your browser" = "https://integratedpathologyunit-icr.github.io/popidd-spot/"
 Repository = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot"
 Changelog = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/releases"
 Issues = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/issues"

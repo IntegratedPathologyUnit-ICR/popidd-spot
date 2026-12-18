@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "POPIDD's SPOT: Spatial Profiling Overview Tool"
+abstract: >-
+  SPOT performs quality control (QC) of spatial transcriptomics datasets exported from AtoMx (Bruker CosMx). It
+  flags cells and fields of view (FOVs) with the same checks as AtoMx, with presets for the 1K, 6K and whole
+  transcriptome panels, shows them in an interactive dashboard with spatial plots, a pseudo-immunofluorescence
+  composite and exploratory clustering of marker intensities, and saves shareable HTML reports. It runs on a desktop
+  or entirely in the web browser, where the data never leaves the user's computer.
+authors:
+  - family-names: Cardoso Rodriguez
+    given-names: Ferran
+    affiliation: "The Institute of Cancer Research"
+    orcid: "https://orcid.org/0000-0002-1376-1242"
+repository-code: "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot"
+url: "https://integratedpathologyunit-icr.github.io/popidd-spot/"
+license: GPL-3.0-or-later
+keywords:
+  - spatial transcriptomics
+  - quality control
+  - CosMx
+  - AtoMx
+  - spatial omics
+  - digital pathology
+# Once Zenodo has archived the first release (0.4.0), add its concept DOI ("Cite all versions", which always resolves
+# to the latest version) here and in the README's DOI badge:
+# doi: 10.5281/zenodo.XXXXXXX
+#
+# When the preprint is out, add it as the preferred citation: GitHub's "Cite this repository" then offers it instead
+# of the software entry above, which stays for Zenodo. Replace it with the journal article once that is published.
+# preferred-citation:
+#   type: article
+#   title: "..."
+#   authors:
+#     - family-names: Cardoso Rodriguez
+#       given-names: Ferran
+#       orcid: "https://orcid.org/0000-0002-1376-1242"
+#   journal: "bioRxiv"
+#   year: 2027
+#   doi: 10.1101/XXXX.XX.XX.XXXXXX
+#   url: "https://doi.org/10.1101/XXXX.XX.XX.XXXXXX"

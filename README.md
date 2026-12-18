@@ -1,7 +1,8 @@
-[![PyPI version](https://badge.fury.io/py/popidd-spot.svg?icon=si%3Apython)](https://badge.fury.io/py/popidd-spot)
 # <img src="https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/popidd_spot/assets/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
 
 POPIDD-SPOT lets you perform spot checks for spatial transcriptomics datasets and generate shareable reports.
+
+[![PyPI](https://img.shields.io/pypi/v/popidd-spot)](https://pypi.org/project/popidd-spot/) [![Python versions](https://img.shields.io/pypi/pyversions/popidd-spot)](https://pypi.org/project/popidd-spot/) [![CI](https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/actions/workflows/test.yaml/badge.svg)](https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/actions/workflows/test.yaml) [![Coverage](https://codecov.io/gh/IntegratedPathologyUnit-ICR/popidd-spot/graph/badge.svg)](https://codecov.io/gh/IntegratedPathologyUnit-ICR/popidd-spot) [![Run in your browser](https://img.shields.io/badge/run-in%20your%20browser-F4C430)](https://integratedpathologyunit-icr.github.io/popidd-spot/) [![DOI](https://zenodo.org/badge/1204882998.svg)](https://zenodo.org/search?q=%22IntegratedPathologyUnit-ICR%2Fpopidd-spot%22)
 
 ![SPOT live app showing the Summary tab for a tonsil dataset, with the sidebar open.](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/SPOT_overview.png)
 
@@ -33,10 +34,6 @@ then:
 | Open the live app and load a file from its sidebar | `uvx popidd-spot` |
 | Save a shareable HTML report | `uvx popidd-spot report my_export.csv` |
 | See all options | `uvx popidd-spot --help`, `uvx popidd-spot report --help` |
-
-> [!NOTE]
-> Until SPOT 0.4.0 is released on PyPI, replace `uvx popidd-spot` with
-> `uvx --from git+https://github.com/IntegratedPathologyUnit-ICR/popidd-spot popidd-spot`.
 
 The first run downloads SPOT and the packages it needs, which takes a minute or two; later runs start
 straight away. `uvx` keeps using the version it downloaded first: run `uvx popidd-spot@latest` to update,
@@ -156,3 +153,12 @@ to 0 in the sidebar turns that check off.
 	- This will download all of the exported data to the folder where the terminal was originally opened from
 - The .csv files will be compressed into the .gz format.
 	- Some applications will support that format, but if you have issues decompressing the file and are on a Unix-like operating system, simply open a new terminal where the .gz file is and then run `gunzip -d ZZZZZ.csv.gz`, where ZZZZZ is the name of the metadata file.
+
+## Citing SPOT
+
+If you use SPOT in your work, please cite it: GitHub's *Cite this repository* button, on the right of the
+repository page, gives the citation in APA and BibTeX formats, from [CITATION.cff](CITATION.cff).
+
+## Licence
+
+popidd-spot is licensed under the [GNU General Public License v3.0 or later](LICENSE).

@@ -139,6 +139,17 @@ jobs:
           uv run --isolated --no-project --with dist/*.whl \
             python -P .github/scripts/smoke_test.py "$VERSION" input/sample_input_data.csv
 
+  browser:
+    # Builds the in-browser app (web/), which runs SPOT with Pyodide, and uses it in headless Chromium. Release
+    # deploys the site built and tested here to GitHub Pages (artifact "github-pages").
+    name: Browser app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - uses: ./.github/actions/browser-app
+
   release-preview:
     # Says on the pull request whether merging it will publish a new version.
     name: Release preview

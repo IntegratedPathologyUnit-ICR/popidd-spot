@@ -1492,13 +1492,13 @@ requires-dist = [
     { name = "bokeh", specifier = ">=3.8.2" },
     { name = "holoviews", specifier = ">=1.22" },
     { name = "hvplot", specifier = ">=0.12.2" },
-    { name = "matplotlib", specifier = ">=3.10.8" },
-    { name = "numpy", specifier = ">=2.2.6" },
+    { name = "matplotlib", specifier = ">=3.8" },
+    { name = "numpy", specifier = ">=2.2" },
     { name = "pandas", specifier = ">=2.3.3" },
     { name = "panel", specifier = ">=1.8.7" },
     { name = "param", specifier = ">=2.0" },
-    { name = "scikit-learn", specifier = ">=1.7.2" },
-    { name = "scipy", specifier = ">=1.15.3" },
+    { name = "scikit-learn", specifier = ">=1.7" },
+    { name = "scipy", specifier = ">=1.14" },
 ]
 
 [package.metadata.requires-dev]

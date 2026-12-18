@@ -1,0 +1,30 @@
+name: Browser app
+description: >
+  Builds the in-browser SPOT (web/build.py) into _site, uses it in headless Chromium as a visitor would
+  (.github/scripts/browser_test.py) and uploads the site as the Pages artifact. Run after checkout, setup-uv and
+  `uv sync --locked`.
+
+runs:
+  using: composite
+  steps:
+    - name: Build the site
+      shell: bash
+      run: uv run python web/build.py --out _site
+    - name: Install Chromium for Playwright
+      shell: bash
+      run: uv run --with playwright playwright install --with-deps chromium
+    - name: Use the app in Chromium (upload the sample, check every plot draws, run clustering, download exports)
+      shell: bash
+      run: uv run --with playwright python .github/scripts/browser_test.py _site input/sample_input_data.csv browser-test
+    - name: Keep the screenshots and log
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: browser-test
+        path: browser-test/
+        retention-days: 7
+    - name: Save the site for GitHub Pages
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: _site
+        retention-days: 7

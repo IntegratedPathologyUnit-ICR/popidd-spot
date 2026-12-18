@@ -12,7 +12,8 @@ runs:
       run: uv run python web/build.py --out _site
     - name: Install Chromium for Playwright
       shell: bash
-      run: uv run --with playwright playwright install --with-deps chromium
+      # Only the headless shell, which headless runs use: not the full browser too
+      run: uv run --with playwright playwright install --with-deps --only-shell chromium
     - name: Use the app in Chromium (upload the sample, check every plot draws, run clustering, download exports)
       shell: bash
       run: uv run --with playwright python .github/scripts/browser_test.py _site input/sample_input_data.csv browser-test

@@ -23,10 +23,9 @@ keywords:
   - AtoMx
   - spatial omics
   - digital pathology
-# Once Zenodo has archived the first release (0.4.0), add its concept DOI ("Cite all versions", which always resolves
-# to the latest version) here and in the README's DOI badge:
-# doi: 10.5281/zenodo.XXXXXXX
-#
+# Concept DOI ("Cite all versions"): always resolves to the latest version on Zenodo
+doi: 10.5281/zenodo.25393882
+
 # When the preprint is out, add it as the preferred citation: GitHub's "Cite this repository" then offers it instead
 # of the software entry above, which stays for Zenodo. Replace it with the journal article once that is published.
 # preferred-citation:

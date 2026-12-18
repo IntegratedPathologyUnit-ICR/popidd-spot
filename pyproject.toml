@@ -1,25 +1,68 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "popidd-spot"
-version = "0.3.0"
-description = "Spatial Profiling Overview Tool "
+dynamic = ["version"]  # read from popidd_spot/__init__.py
+description = "POPIDD's SPOT: Spatial Profiling Overview Tool, quality control for spatial transcriptomics exports from AtoMx"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{name = "Ferran Cardoso Rodriguez", email = "ferran.cardoso@icr.ac.uk"}]
+keywords = [
+    "spatial-transcriptomics", "quality-control", "cosmx", "atomx", "spatial-omics", "digital-pathology",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
 dependencies = [
     "bokeh>=3.8.2",
+    "holoviews>=1.22",
     "hvplot>=0.12.2",
-    "ipykernel>=7.2.0",
     "matplotlib>=3.10.8",
     "numpy>=2.2.6",
     "pandas>=2.3.3",
     "panel>=1.8.7",
-    "param>=1.13.0",
+    "param>=2.0",
     "scikit-learn>=1.7.2",
     "scipy>=1.15.3",
 ]
 
-[build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+[project.scripts]
+popidd-spot = "popidd_spot.cli:main"
 
-[tool.setuptools]
-packages = []
+[project.urls]
+Repository = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot"
+Changelog = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/releases"
+Issues = "https://github.com/IntegratedPathologyUnit-ICR/popidd-spot/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "popidd_spot.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["popidd_spot"]
+
+[tool.setuptools.package-data]
+popidd_spot = ["assets/*.svg"]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.2.0",
+]
+
+[tool.uv]
+# Rebuild the package metadata when the version in __init__.py changes (it is the single source of truth).
+cache-keys = [{ file = "pyproject.toml" }, { file = "popidd_spot/__init__.py" }]

@@ -1,7 +1,7 @@
 [![PyPI version](https://badge.fury.io/py/popidd-spot.svg?icon=si%3Apython)](https://badge.fury.io/py/popidd-spot)
-# <img src="https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/branding/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
+# <img src="https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/popidd_spot/assets/spot-mark.svg" alt="SPOT logo" width="48" align="center"> POPIDD-SPOT: Spatial Profiling Overview Tool
 
-POPIDD-SPOT let's you perform spot checks for spatial transcriptomics datasets and generate shareable reports.
+POPIDD-SPOT lets you perform spot checks for spatial transcriptomics datasets and generate shareable reports.
 
 ![SPOT live app showing the Summary tab for a tonsil dataset, with the sidebar open.](https://raw.githubusercontent.com/IntegratedPathologyUnit-ICR/popidd-spot/main/assets/img/SPOT_overview.png)
 
@@ -23,10 +23,32 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
 
 ### Running SPOT
 
-- Ensure *input* folder is empty before adding the data to it
-- Serve a live app for exploration:
-  - Run live with `uv run panel serve spot.py`
-  - The side toolbar can be used to, among others, load a file into POPIDD-SPOT.
+SPOT runs with `uvx`, which comes with `uv`: there is nothing else to install. Open a terminal in the
+folder with your data (on Windows, right-click the folder in File Explorer and choose *Open in Terminal*),
+then:
+
+| To | Run |
+| -- | --- |
+| Explore a dataset in the live app | `uvx popidd-spot my_export.csv` |
+| Open the live app and load a file from its sidebar | `uvx popidd-spot` |
+| Save a shareable HTML report | `uvx popidd-spot report my_export.csv` |
+| See all options | `uvx popidd-spot --help`, `uvx popidd-spot report --help` |
+
+> [!NOTE]
+> Until SPOT 0.4.0 is released on PyPI, replace `uvx popidd-spot` with
+> `uvx --from git+https://github.com/IntegratedPathologyUnit-ICR/popidd-spot popidd-spot`.
+
+The first run downloads SPOT and the packages it needs, which takes a minute or two; later runs start
+straight away. `uvx` keeps using the version it downloaded first: run `uvx popidd-spot@latest` to update,
+or `uvx popidd-spot@0.4.0` to use a given version. Reports record the SPOT version that made them. If you
+use SPOT often, `uv tool install popidd-spot` installs it once, and the command is then just `popidd-spot`.
+
+Reports and exported data are saved in a *report* folder next to the CSV. With no CSV given, SPOT uses the
+first CSV in an *input* folder where it is started, and saves to a *report* folder there. `--output-dir`
+saves them elsewhere.
+
+- The live app opens in your web browser. Press `Ctrl+C` in the terminal to stop it.
+  - The sidebar can be used to, among others, load a file into POPIDD-SPOT.
   - The app has four tabs:
     - **Summary**: key metrics, QC flags and spatial plots, then the run information next to the QC checks used.
     - **QC Metrics**: cell-level distributions, negative probes and the per-FOV metrics table.
@@ -36,10 +58,8 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
     - **IF Phenotypes**: exploratory PCA and clustering of the IF marker intensities
     (not gene expression), with its own parameters and run button (live app only). The default
     of 4 clusters separates PanCK-high, CD45-high, CD68-high and marker-low cells.
-- Export an HTML report with limited interactibility for sharing:
-  - Create reports with `uv run python spot.py`
-  - A report for the first file in the input folder (if multiple are present) will
-  be saved as *report/SPOTqc-report_\<run name\>.html*, where the run name is the
+- `popidd-spot report` saves an HTML report with limited interactivity, for sharing:
+  - The report is saved as *report/SPOTqc-report_\<run name\>.html*, where the run name is the
   `Run_Tissue_name` from the metadata (or the input file name if that is missing).
   - Optional flags (can be combined):
     - `--export-csv` also saves the data with the QC flag columns added as
@@ -47,8 +67,17 @@ Refer to the sample file for an example or the [Downloading Metadata section](#d
     - `--with-analysis` also runs the exploratory IF marker clustering and
     includes the IF Phenotypes tab (and the cluster/PC columns in the exported CSV).
     Without it, the report's Run Information notes that the analysis was not run.
-  - Example: `uv run python spot.py --export-csv --with-analysis`
-- The export buttons in the live app use the same file names.
+  - Example: `uvx popidd-spot report my_export.csv --export-csv --with-analysis`
+- The export buttons in the live app use the same file names and folder. A file loaded from the
+  sidebar is exported to a *report* folder where SPOT was started, as the browser does not tell
+  SPOT where the file is.
+
+### Development
+
+Clone the repository, then run SPOT from it with `uv run popidd-spot` (and `uv run popidd-spot report`):
+`uv run` installs the dependencies pinned in *uv.lock* and SPOT itself, in editable mode, so changes to
+*popidd_spot/* take effect on the next run. The older `uv run panel serve spot.py` and
+`uv run python spot.py` still work in 0.4.0, but are deprecated.
 
 ### QC checks
 

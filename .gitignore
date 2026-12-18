@@ -1,5 +1,37 @@
-popidd_spot.egg-info/
+# Python / packaging
 __pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+
+# uv environment (uv.lock and .python-version ARE committed)
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Tests / coverage / linters
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment / secrets
+.env
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local data and work
 input/internal_datasets/
 report/internal_datasets/
 manuscript/

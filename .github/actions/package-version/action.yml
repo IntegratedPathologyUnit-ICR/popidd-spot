@@ -1,0 +1,54 @@
+name: Package version
+description: >-
+  Read the package version from its single source ([project] version in pyproject.toml, bumped with
+  `uv version --bump`) and check whether the tag v<version> already exists on origin, i.e. whether that version
+  was already released. Needs a prior actions/checkout.
+
+outputs:
+  name:
+    description: Distribution name from [project] name, e.g. popidd-spot
+    value: ${{ steps.read.outputs.name }}
+  module:
+    description: Import name of the package, e.g. popidd_spot
+    value: ${{ steps.read.outputs.module }}
+  version:
+    description: The version, e.g. 0.4.0
+    value: ${{ steps.read.outputs.version }}
+  tag:
+    description: The release tag for this version, e.g. v0.4.0
+    value: ${{ steps.read.outputs.tag }}
+  released:
+    description: '"true" if the tag already exists on origin, otherwise "false"'
+    value: ${{ steps.tag.outputs.released }}
+
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      run: |
+        python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+        import pathlib, tomllib
+
+        project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
+        print(f"name={project['name']}")
+        print(f"module={project['name'].replace('-', '_')}")
+        print(f"version={project['version']}")
+        print(f"tag=v{project['version']}")
+        EOF
+
+    - id: tag
+      shell: bash
+      env:
+        TAG: ${{ steps.read.outputs.tag }}
+      run: |
+        # --exit-code: 0 if the tag exists, 2 if it does not; anything else (e.g. no access) is an error, not "unreleased"
+        set +e
+        git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null
+        status=$?
+        set -e
+        case $status in
+          0) echo "released=true" >> "$GITHUB_OUTPUT" ;;
+          2) echo "released=false" >> "$GITHUB_OUTPUT" ;;
+          *) echo "::error::git ls-remote failed with status $status"; exit 1 ;;
+        esac

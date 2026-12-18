@@ -1,0 +1,2 @@
+# The tests need the sample data in input/, which stays in the repository: keep both out of the sdist.
+prune tests

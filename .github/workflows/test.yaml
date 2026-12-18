@@ -1,0 +1,168 @@
+name: CI
+# Runs on pushes to every branch and on pull requests (which test the merge with the base branch).
+# The Release workflow also calls it, so nothing is published unless these jobs pass.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # When Release calls this workflow, github.workflow is "Release", so the group differs from the one of the CI run
+  # for the same push, and neither cancels the other. (Release itself uses a fixed group name for that reason.)
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    # Same hooks as locally (.pre-commit-config.yaml): ruff and the file checks.
+    name: Lint & file checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep in step with the classifiers in pyproject.toml; the PyPI badge reads those.
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      # This run's coverage goes to the job summary, and Release uploads it to Codecov.
+      COVERAGE_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      - run: uv run coverage run -m pytest
+      - name: Coverage summary
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: |
+          echo "### Coverage (Python $COVERAGE_PYTHON)" >> "$GITHUB_STEP_SUMMARY"
+          uv run coverage report --format=markdown --no-skip-covered --fail-under=0 >> "$GITHUB_STEP_SUMMARY"
+      - name: Coverage check (fail_under in pyproject.toml)
+        run: uv run coverage report
+      - name: Save coverage.xml for Release
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: uv run coverage xml
+      - if: matrix.python-version == env.COVERAGE_PYTHON
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 7
+
+  package:
+    # Builds the sdist and wheel and checks them. Release publishes the files built here, in its own call of this
+    # workflow, so what is checked is exactly what goes to PyPI.
+    name: Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Point the README's relative links at this commit
+        # PyPI shows README.md as the project page but cannot resolve relative paths. Only the copy that goes into
+        # the package changes, not the repository.
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re
+
+          readme = pathlib.Path("README.md")
+          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+
+          def absolute(match):
+              bang, text, target = match.groups()
+              if re.match(r"[a-z][a-z0-9+.-]*:|#|/", target, re.IGNORECASE):  # URLs, anchors, site paths
+                  return match.group(0)
+              if not pathlib.Path(target.split("#")[0]).exists():
+                  raise SystemExit(f"README.md links to {target}, which is not in the repository")
+              base = f"https://raw.githubusercontent.com/{repo}/{sha}" if bang else f"https://github.com/{repo}/blob/{sha}"
+              print(f"{target} -> {base}/{target}")
+              return f"{bang}[{text}]({base}/{target})"
+
+          readme.write_text(re.sub(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)", absolute, readme.read_text()))
+          EOF
+      - run: uv build
+      - name: Check the package contents and that the metadata renders on PyPI
+        run: |
+          uvx twine check --strict dist/*
+          # The sample data and example report stay in the repository only.
+          if tar tzf dist/*.tar.gz | grep -E '/(input|report|tests)/'; then
+            echo "::error::the sdist contains data or tests"; exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  smoke:
+    # Installs the wheel built above in a clean environment, as `uvx popidd-spot` does, and runs the command:
+    # many users are on Windows or macOS.
+    name: Installed wheel (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        uses: ./.github/actions/package-version
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          uv run --isolated --no-project --with dist/*.whl \
+            python -P .github/scripts/smoke_test.py "$VERSION" input/sample_input_data.csv
+
+  release-preview:
+    # Says on the pull request whether merging it will publish a new version.
+    name: Release preview
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        uses: ./.github/actions/package-version
+      - env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASED: ${{ steps.version.outputs.released }}
+          ENABLED: ${{ vars.PYPI_RELEASES }}
+        run: |
+          if [ "$RELEASED" = true ]; then
+            message="$TAG is already released, so merging publishes nothing. To release, bump the version with \`uv version --bump minor\` (or patch, major)."
+            echo "::notice title=No release::$message"
+          elif [ "$ENABLED" != true ]; then
+            message="$TAG is new, but releases are off (repository variable PYPI_RELEASES is not 'true'), so merging publishes nothing."
+            echo "::notice title=Releases off::$message"
+          else
+            message="Merging publishes $NAME $VERSION to PyPI and tags $TAG, once CI passes on main."
+            echo "::notice title=Release $TAG::$message"
+          fi
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"

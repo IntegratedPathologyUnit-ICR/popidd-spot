@@ -78,6 +78,8 @@ def test_generate_report_with_analysis_and_csv(app, tmp_path, monkeypatch):
     assert f"with SPOT {__version__}" in html  # Run information
     assert "Training Tonsil" in html
     assert app.TAB_IF_PHENOTYPES in html
+    assert "loadingspinner.css" not in html  # the live app's busy spinner has no place in a static report
+    assert app.app.busy_indicator is not None  # ... but the live app keeps it
 
     data = pd.read_csv(saved[1], low_memory=False)
     assert len(data) == 34_589

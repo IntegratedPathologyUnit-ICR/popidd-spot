@@ -11,6 +11,7 @@ import io
 import logging
 import os
 import re
+import sys
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -43,6 +44,14 @@ from popidd_spot.cli import INPUT_ENV, OUTPUT_DIR_ENV
 # =============================================================================
 
 pn.extension("tabulator", "filedropper", design="bootstrap", theme="default")
+
+# True when SPOT runs inside the browser (Pyodide; see web/), where there is no server and no local disk:
+# datasets come from the sidebar upload and exports are handed to the browser as downloads.
+IN_BROWSER = sys.platform == "emscripten"
+if IN_BROWSER:
+    # HoloViews draws with WebGL by default, and under Pyodide the WebGL glyphs never appear (axes and colour
+    # bars do); the canvas backend draws everything.
+    hv.renderer("bokeh").webgl = False
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 LOGGER = logging.getLogger(__name__)
@@ -836,7 +845,12 @@ def prepare_dataset(df: pd.DataFrame, thr: QCThresholds | None = None) -> pd.Dat
 def load_default_data() -> tuple[pd.DataFrame, str]:
     path = get_first_csv_path()
     if path is None:
-        set_status(f"No CSV files found in `{configured_input()}`. Select a dataset from the sidebar to begin.", "warning")
+        if IN_BROWSER:
+            set_status("Upload a CSV in the sidebar to begin. Your data stays local and nothing is uploaded "
+                       "to a server.", "info")
+        else:
+            set_status(f"No CSV files found in `{configured_input()}`. Select a dataset from the sidebar to begin.",
+                       "warning")
         return empty_df(), "No dataset loaded"
     try:
         df = prepare_dataset(read_csv_from_source(path))
@@ -2765,7 +2779,10 @@ def styled_template(report_mode: bool, **kwargs) -> pn.template.BootstrapTemplat
         header=[brand_header(report_mode)],
         header_background=BRAND_YELLOW,
         header_color=BRAND_NAVY,
-        busy_indicator=pn.indicators.LoadingSpinner(width=20, height=20, color="dark", bgcolor="dark"),
+        # The spinner shows when the live app is computing; a static report never is, so it has none.
+        busy_indicator=None if report_mode else pn.indicators.LoadingSpinner(
+            width=20, height=20, color="dark", bgcolor="dark"
+        ),
         # A local file path: Panel embeds it, so static reports keep the icon too.
         **({"favicon": str(LOGO_PATH)} if LOGO_PATH.is_file() else {}),
         **kwargs,
@@ -2910,10 +2927,30 @@ def save_data_as_csv(filename: str | os.PathLike | None = None) -> Path:
     return output
 
 
+def browser_download(path: Path, mime_type: str) -> None:
+    """In the browser, hand a file from Pyodide's in-memory file system to the user as a download."""
+    import js  # Pyodide's bridge to the page; only exists in the browser
+    from pyodide.ffi import create_once_callable, to_js
+
+    blob = js.Blob.new(to_js([path.read_bytes()]), to_js({"type": mime_type}, dict_converter=js.Object.fromEntries))
+    url = js.URL.createObjectURL(blob)
+    link = js.document.createElement("a")
+    link.href, link.download = url, path.name
+    js.document.body.appendChild(link)
+    link.click()
+    link.remove()
+    js.setTimeout(create_once_callable(lambda: js.URL.revokeObjectURL(url)), 60_000)
+    path.unlink(missing_ok=True)  # the download has its own copy; free the browser's memory
+
+
 def on_export_html_clicked(event) -> None:
     try:
         output = save_as_html()
-        set_status(f"HTML report exported to `{output}`", "success")
+        if IN_BROWSER:
+            browser_download(output, "text/html")
+            set_status(f"HTML report downloaded as `{output.name}`", "success")
+        else:
+            set_status(f"HTML report exported to `{output}`", "success")
     except Exception as exc:
         LOGGER.exception("Error exporting HTML")
         set_status(f"Error exporting HTML: {exc}", "danger")
@@ -2921,7 +2958,10 @@ def on_export_html_clicked(event) -> None:
 
 def on_export_csv_clicked(event) -> None:
     try:
-        save_data_as_csv()
+        output = save_data_as_csv()
+        if IN_BROWSER and output.is_file():
+            browser_download(output, "text/csv")
+            set_status(f"Data downloaded as `{output.name}`", "success")
     except Exception as exc:
         LOGGER.exception("Error exporting CSV")
         set_status(f"Error exporting CSV: {exc}", "danger")

@@ -6,7 +6,8 @@ name: Release
 # pyproject.toml and uv.lock, and open a pull request. Its "Release preview" check says whether merging will release,
 # and its "Package" and "Installed wheel" checks build and test the package. Once merged, this workflow runs the full
 # CI again, publishes the files it built to PyPI, tags v<version>, creates a GitHub Release (which Zenodo archives,
-# once the repository is switched on there) and uploads coverage to Codecov.
+# once the repository is switched on there), deploys the browser app it built to GitHub Pages and uploads coverage
+# to Codecov.
 #
 # One-time setup:
 # 1. pypi.org -> Your projects -> popidd-spot -> Manage -> Publishing: add a trusted publisher for this repository's
@@ -16,7 +17,8 @@ name: Release
 #    plan allows it) so each release waits for your approval.
 # 3. Optional: enable the repository on codecov.io. Uploads use OIDC, so no token is needed.
 # 4. Optional: zenodo.org -> GitHub: switch the repository on, before the first release to archive.
-# 5. GitHub -> Settings -> Secrets and variables -> Actions -> Variables: add PYPI_RELEASES = true. Until then, real
+# 5. GitHub -> Settings -> Pages -> Build and deployment -> Source: "GitHub Actions", for the browser app.
+# 6. GitHub -> Settings -> Secrets and variables -> Actions -> Variables: add PYPI_RELEASES = true. Until then, real
 #    releases are off: this workflow only reports what it would release.
 # If a release fails (say, the trusted publisher was misconfigured), fix the cause and re-run the failed jobs, or run
 # this workflow by hand on main (Actions -> Release -> Run workflow).
@@ -108,6 +110,24 @@ jobs:
         run: |
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" --generate-notes
+
+  pages:
+    # The browser app of this version: the site that the "Browser app" job of the CI run above built and tested.
+    name: Deploy browser app to GitHub Pages
+    needs: [version, test, publish]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write # deploy-pages proves to Pages, with this workflow's OIDC token, that the site comes from here
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
 
   codecov:
     # Only releases are uploaded, so the coverage badge shows the latest released version.

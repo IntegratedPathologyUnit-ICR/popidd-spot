@@ -35,3 +35,7 @@ Thumbs.db
 input/internal_datasets/
 report/internal_datasets/
 manuscript/
+
+# In-browser build (web/build.py) and its test (.github/scripts/browser_test.py)
+_site/
+browser-test/

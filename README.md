@@ -72,6 +72,19 @@ saves them elsewhere.
   sidebar is exported to a *report* folder where SPOT was started, as the browser does not tell
   SPOT where the file is.
 
+### SPOT in your browser, with nothing to install
+
+The live app also runs entirely inside your web browser at
+<https://integratedpathologyunit-icr.github.io/popidd-spot/>. Upload a CSV from the sidebar; the export
+buttons download the report and data. **Your data never leaves your computer**: the page runs SPOT's own
+Python code in the browser (with [Pyodide](https://pyodide.org)), and nothing is sent to a server.
+
+- The first visit downloads Python and SPOT's packages, which takes about 30 s; browsers cache them for later visits.
+- It is the same SPOT, with the same QC and results, as the version on PyPI (the site is updated with each release).
+- It has been tested with 345,000 cells (a 186 MB CSV): loading and QC take about 20 s and the clustering
+  about a minute. The page pauses while it computes. Browsers limit how much memory a page may use, so much
+  larger datasets are better run with `uvx`.
+
 ### Development
 
 Clone the repository, then run SPOT from it with `uv run popidd-spot` (and `uv run popidd-spot report`):
@@ -85,6 +98,11 @@ Clone the repository, then run SPOT from it with `uv run popidd-spot` (and `uv r
   (once per clone), or by hand with `uv run pre-commit run --all-files`.
 - The sample data's QC flag counts are pinned in *tests/test_sample.py*: a change to the QC that alters
   them fails the tests until the new counts are checked and updated there.
+- Browser app: `uv run python web/build.py` builds the in-browser site into *_site/*; try it with
+  `python -m http.server -d _site` and <http://localhost:8000>. CI's "Browser app" job builds it and uses it in
+  headless Chromium (*.github/scripts/browser_test.py*), and each release deploys it to GitHub Pages. Pyodide
+  ships its own builds of numpy, scipy, scikit-learn and matplotlib, so SPOT's minimum versions of those must
+  not go above Pyodide's (see *pyproject.toml*).
 - Releasing: bump the version in a branch with `uv version --bump minor` (or `patch`, `major`), open a pull
   request and merge it. Merging a version that has no `v<version>` tag yet publishes it to PyPI, tags it and
   creates a GitHub Release; merges that do not bump the version publish nothing. See
